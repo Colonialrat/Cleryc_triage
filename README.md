@@ -9,16 +9,16 @@ Nothing runs AI on the customer machine. The collector only reads; it never chan
 Open **Command Prompt** and paste this to download, extract, and run Cleryc Triage:
 
 ```bat
-mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/cleryc-triage/releases/latest/download/cleryc-triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && "%TEMP%\triage\Run-Triage.bat"
+mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/Cleryc_triage/releases/latest/download/Cleryc_triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && "%TEMP%\triage\Run-Triage.bat"
 ```
 
 To download and extract only, so you can inspect the files first:
 
 ```bat
-mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/cleryc-triage/releases/latest/download/cleryc-triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && explorer "%TEMP%\triage"
+mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/Cleryc_triage/releases/latest/download/Cleryc_triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && explorer "%TEMP%\triage"
 ```
 
-You can also download `cleryc-triage.zip` from the [latest release](https://github.com/Colonialrat/cleryc-triage/releases/latest) and extract it onto a USB drive.
+You can also download `Cleryc_triage.zip` from the [latest release](https://github.com/Colonialrat/Cleryc_triage/releases/latest) and extract it onto a USB drive.
 
 ## Offline USB usage
 

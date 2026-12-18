@@ -15,9 +15,9 @@ FOLDER CONTENTS
   README.txt            This file
 
 1) COPY TO THE 256 GB USB DRIVE
-  - Extract cleryc-triage.zip.
-  - Copy the whole "cleryc-triage" folder onto the USB drive
-    (for example E:\cleryc-triage\). Keep all files together.
+  - Extract Cleryc_triage.zip.
+  - Copy the whole "Cleryc_triage" folder onto the USB drive
+    (for example E:\Cleryc_triage\). Keep all files together.
   - For unbootable PCs, also keep your bootable Linux Mint Live USB handy;
     copy this folder onto a separate data USB (or a data partition) that the
     Live session can write to.
