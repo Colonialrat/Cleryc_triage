@@ -1,0 +1,12 @@
+# Diagnostic reports (never commit customer data)
+reports/*.txt
+reports/*.log
+!reports/.gitkeep
+
+# Archives
+*.zip
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

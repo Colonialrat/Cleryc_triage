@@ -1,0 +1,102 @@
+@echo off
+setlocal EnableExtensions
+title Cleryc Triage by Cleryc Labs - Portable USB Triage Collector
+cd /d "%~dp0"
+
+set "SCRIPT_DIR=%~dp0"
+set "PS1=%SCRIPT_DIR%Collect-Triage.ps1"
+set "PSARGS=%*"
+set "PSHOST=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PSHOST%" set "PSHOST=pwsh.exe"
+
+if not exist "%PS1%" (
+    echo.
+    echo   ERROR: Collect-Triage.ps1 was not found in "%SCRIPT_DIR%"
+    echo   Make sure Run-Triage.bat and Collect-Triage.ps1 are in the same folder.
+    goto :end
+)
+
+rem ---- Already elevated? Run the collector directly and pass through CLI args.
+net session >nul 2>&1
+if %errorlevel% equ 0 (
+    echo.
+    echo   [Cleryc] Running as Administrator.
+    "%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
+    goto :end
+)
+
+rem ---- Does the command line already request -Redact?
+set "HASREDACT="
+if defined PSARGS echo.%PSARGS% | find /i "redact" >nul 2>&1 && set "HASREDACT=-Redact"
+
+echo.
+echo   ==============================================================
+echo    Cleryc Triage by Cleryc Labs  ^|  Portable USB Triage Collector
+echo   ==============================================================
+echo    This window is NOT running as Administrator.
+echo.
+echo     [Y] Elevate to Admin            ^(recommended - unlocks SMART counters ^& full System logs^)
+echo     [N] Run as Standard User        ^(no UAC prompt, read-only^)
+echo     [R] Elevate to Admin + Redact mode      ^(-Redact^)
+echo     [S] Standard User + Redact mode         ^(-Redact^)
+echo.
+choice /c YNRS /n /m "   Choose [Y/N/R/S]: "
+set "SEL=%errorlevel%"
+
+if "%SEL%"=="1" goto :elevate
+if "%SEL%"=="2" goto :standard
+if "%SEL%"=="3" goto :elevate_redact
+if "%SEL%"=="4" goto :standard_redact
+echo.
+echo   No selection made. Exiting.
+goto :end
+
+:standard
+echo.
+echo   [Cleryc] Running as Standard User ^(read-only^)...
+"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
+goto :end
+
+:standard_redact
+echo.
+echo   [Cleryc] Running as Standard User with -Redact...
+if defined HASREDACT (
+    "%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
+) else (
+    "%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Redact %*
+)
+goto :end
+
+:elevate
+set "ELEV_EXTRA="
+goto :do_elevate
+
+:elevate_redact
+set "ELEV_EXTRA=-Redact"
+if defined HASREDACT set "ELEV_EXTRA="
+goto :do_elevate
+
+:do_elevate
+set "ELEV_ARGS=%ELEV_EXTRA% %PSARGS%"
+echo.
+echo   [Cleryc] Requesting Administrator elevation ^(accept the UAC prompt^)...
+rem The elevated PowerShell reads the collector path and arguments from inherited
+rem environment variables, which avoids fragile quoting when the USB path has spaces.
+rem The elevated command is passed as -EncodedCommand and keeps its window open
+rem until Enter is pressed so the saved report path and flags stay visible.
+set "CLERYC_PS=%PSHOST%"
+set "CLERYC_PS1=%PS1%"
+set "CLERYC_ARGS=%ELEV_ARGS%"
+"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "$c = '$h = @{}; if ($env:CLERYC_ARGS -match ''(?i)redact'') { $h[''Redact''] = $true }; & $env:CLERYC_PS1 @h; Write-Host ''''; Read-Host ''Press Enter to close this window'' | Out-Null'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); try { Start-Process -FilePath $env:CLERYC_PS -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -Verb RunAs -Wait -ErrorAction Stop | Out-Null; exit 0 } catch { Write-Host ('   Elevation cancelled or failed: ' + $_.Exception.Message) -ForegroundColor Yellow; exit 1 }"
+if errorlevel 1 (
+    echo.
+    echo   Elevation did not happen. Running as Standard User instead ^(read-only^)...
+    "%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %ELEV_ARGS%
+)
+goto :end
+
+:end
+echo.
+pause
+endlocal
+exit /b 0

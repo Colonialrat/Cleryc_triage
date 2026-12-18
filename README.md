@@ -1,0 +1,63 @@
+# Cleryc Triage
+
+**Cleryc Triage by Cleryc Labs** is a portable, read-only Windows & Linux diagnostic collector for the tech bench. Put it on a USB drive, plug the drive into a sick PC (Windows, or an unbootable PC booted from a Linux Mint Live USB), and it gathers diagnostics into one compact `triage-report-*.txt` file (about 50-200 KB) in the `reports/` folder.
+
+Nothing runs AI on the customer machine. The collector only reads; it never changes customer settings, registry keys, services, or files.
+
+## Quick download on Windows 10/11 (no login needed)
+
+Open **Command Prompt** and paste this to download, extract, and run Cleryc Triage:
+
+```bat
+mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/cleryc-triage/releases/latest/download/cleryc-triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && "%TEMP%\triage\Run-Triage.bat"
+```
+
+To download and extract only, so you can inspect the files first:
+
+```bat
+mkdir "%TEMP%\triage" 2>nul & curl -fL https://github.com/Colonialrat/cleryc-triage/releases/latest/download/cleryc-triage.zip -o "%TEMP%\triage.zip" && tar -xf "%TEMP%\triage.zip" -C "%TEMP%\triage" && explorer "%TEMP%\triage"
+```
+
+You can also download `cleryc-triage.zip` from the [latest release](https://github.com/Colonialrat/cleryc-triage/releases/latest) and extract it onto a USB drive.
+
+## Offline USB usage
+
+**Windows 10/11:** plug in the USB and double-click `Run-Triage.bat`. If the window is not already running as Administrator, choose:
+
+- `[Y]` Elevate to Admin (recommended: unlocks SMART counters and full System logs)
+- `[N]` Run as Standard User (no UAC prompt, read-only)
+- `[R]` Elevate to Admin + Redact mode (masks usernames, emails, IPs, serials)
+- `[S]` Standard User + Redact mode
+
+Collection takes about 10-20 seconds. The report is saved as `reports\triage-report-<COMPUTER>-<YYYYMMDD-HHMMSS>.txt`.
+
+Optional command line: `Run-Triage.bat -Redact`. Works with built-in Windows PowerShell 5.1 and PowerShell 7+.
+
+**Linux Mint / Live USB (unbootable Windows PCs or Linux PCs):** boot the Live USB, plug in the data USB holding this folder, open a terminal in the folder, then run:
+
+```bash
+chmod +x collect-triage.sh    # only needed once
+sudo ./collect-triage.sh
+```
+
+Options: `--mount-ntfs` / `--no-mount-ntfs` (skip the question about the read-only Windows partition check), `--redact`, `--help`. NTFS partitions are mounted read-only into a temporary folder under `/tmp` and always unmounted afterwards. The report is saved as `reports/triage-report-linux-<HOST>-<YYYYMMDD-HHMMSS>.txt`.
+
+## What it captures
+
+- System overview: OS, hardware, CPU, RAM, uptime, privilege level
+- Disk health: free space, SMART / reliability counters, disk errors
+- Crash evidence: recent BSODs, minidumps, Kernel-Power 41, WHEA hardware errors
+- Devices: errored Device Manager devices, driver problems
+- Security and state: Defender status, pending reboot, update state
+- Network basics: adapters, reachability, DNS
+- Linux: dmesg, journal errors, SMART, dmidecode, thermal data, and (optionally) a read-only look at Windows NTFS partitions
+
+Every report starts with **auto-flags** (low disk space, unhealthy disks, recent BSODs, hardware errors, and similar) so the most likely problems are visible first. See `README.txt` for the full quick-start guide.
+
+## Privacy
+
+Reports can contain hostnames, usernames, serial numbers, and IP/MAC addresses. Use Redact mode (`-Redact` / `--redact`) before sharing a report, and don't commit reports to this repository (`reports/*.txt` is ignored by git).
+
+## License
+
+[MIT](LICENSE) - Copyright (c) 2026 Wyatt Petersen / Cleryc Labs
