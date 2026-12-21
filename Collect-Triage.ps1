@@ -107,6 +107,37 @@ function Invoke-Safe {
     }
 }
 
+function Invoke-CmdSafe {
+    param([string]$Exe, [string]$Arguments = '', [int]$TimeoutSec = 10, [string]$Label = 'command')
+    $full = Join-Path $env:SystemRoot ('System32\' + $Exe)
+    if (-not (Test-Path -LiteralPath $full)) { $full = $Exe }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $full
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = $null
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            try { $p.Kill() } catch { }
+            Add-Note "$Label timed out after $TimeoutSec s (skipped)."
+            return [pscustomobject]@{ Ok = $false; Text = ''; Error = "timeout after $TimeoutSec s" }
+        }
+        $txt = $outTask.Result
+        $err = $errTask.Result
+        return [pscustomobject]@{ Ok = $true; Text = [string]$txt; Error = [string]$err }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Text = ''; Error = $_.Exception.Message }
+    } finally {
+        if ($p) { try { $p.Dispose() } catch { } }
+    }
+}
+
 function Get-RegValueSafe {
     param([string]$Path, [string]$Name)
     try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
@@ -1787,37 +1818,6 @@ elseif ($dnsRes -notlike 'OK*') { Add-Flag 'WARN' 'DNS lookup for microsoft.com 
 # v1.2.0 additions: all strictly read-only, built-in Windows tools only, each
 # external command / CIM query runs through Invoke-Safe with a hard timeout.
 $benchLines = New-Object System.Collections.Generic.List[string]
-
-function Invoke-CmdSafe {
-    param([string]$Exe, [string]$Arguments = '', [int]$TimeoutSec = 10, [string]$Label = 'command')
-    $full = Join-Path $env:SystemRoot ('System32\' + $Exe)
-    if (-not (Test-Path -LiteralPath $full)) { $full = $Exe }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $full
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $p = $null
-    try {
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            try { $p.Kill() } catch { }
-            Add-Note "$Label timed out after $TimeoutSec s (skipped)."
-            return [pscustomobject]@{ Ok = $false; Text = ''; Error = "timeout after $TimeoutSec s" }
-        }
-        $txt = $outTask.Result
-        $err = $errTask.Result
-        return [pscustomobject]@{ Ok = $true; Text = [string]$txt; Error = [string]$err }
-    } catch {
-        return [pscustomobject]@{ Ok = $false; Text = ''; Error = $_.Exception.Message }
-    } finally {
-        if ($p) { try { $p.Dispose() } catch { } }
-    }
-}
 
 # Reads the last $MaxBytes of a (possibly huge) text file without loading it all.
 # Handles UTF-8/ANSI and UTF-16 LE log files.
