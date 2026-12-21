@@ -895,6 +895,34 @@ if ($avRes.Ok -and $avRes.Output.Count -gt 0) {
 }
 
 
+# Parses powercfg /getactivescheme output, e.g. "Power Scheme GUID: 381b4222-... (Balanced)".
+function ConvertFrom-PowerSchemeText {
+    param([string]$Text)
+    $guid = ''; $name = ''; $kind = ''
+    $t = ([string]$Text -replace '\s+', ' ').Trim()
+    $gm = [regex]::Match($t, '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+    if ($gm.Success) { $guid = $gm.Value.ToLowerInvariant() }
+    $nm = [regex]::Match($t, '\(([^()]*)\)\s*$')
+    if ($nm.Success) { $name = $nm.Groups[1].Value.Trim() }
+    $planMap = @{ 'a1841308-3541-4fab-bc81-f71556f20b4a' = 'Power saver'; '381b4222-f694-41f0-9685-ff5bb260df2e' = 'Balanced'; '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' = 'High performance'; 'e9a42b02-d5df-448d-aa00-03f14749eb61' = 'Ultimate' }
+    if ($planMap.ContainsKey($guid)) { $kind = $planMap[$guid] }
+    $display = ''
+    if ($name) { $display = $name; if ($guid) { $display = '{0} ({1})' -f $name, $guid } }
+    elseif ($kind) { $display = '{0} ({1})' -f $kind, $guid }
+    elseif ($guid) { $display = $guid }
+    elseif ($t) { $display = $t }
+    return [pscustomobject]@{ Guid = $guid; Name = $name; Kind = $kind; Display = $display; Raw = $t }
+}
+
+# Returns the text of a powercfg /getactivescheme result, checking stderr too.
+function Get-PowerSchemeResultText {
+    param($Res)
+    if (-not $Res) { return '' }
+    if ($Res.Ok -and ([string]$Res.Text).Trim()) { return [string]$Res.Text }
+    if ($Res.Ok -and ([string]$Res.Error) -match '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') { return [string]$Res.Error }
+    return ''
+}
+
 # ---------------------------------------------------------- processes -------
 Write-Host '   - Processes / resource usage'
 $procLines = New-Object System.Collections.Generic.List[string]
@@ -1039,7 +1067,9 @@ $perfScript = {
     try { $res.CpuInfo = @(Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -ErrorAction Stop | Where-Object { $_.Name -eq '_Total' -or $_.Name -eq '0,_Total' } | Select-Object Name, PercentProcessorPerformance, ProcessorFrequency, PercentofMaximumFrequency, PercentProcessorUtility) } catch { $res.CpuErr = $_.Exception.Message }
     [pscustomobject]$res
 }
-$null = Invoke-Safe -TimeoutSec 6 -Label 'Performance counters (warm-up)' -Script $perfScript
+# No WMI perf-counter warm-up inside this window: in a live PS 5.1 run the warm-up timed out after 6 s
+# and stretched the 1 s CPU sample to 7.1 s. PerfFormattedData values are current values, so the single
+# read right after snapshot B is enough.
 Start-Sleep -Milliseconds 1000
 try { $snapB = Get-ProcSnapshot } catch { }
 $swSample.Stop()
@@ -1072,8 +1102,8 @@ if ($sampleOk -and $appGroups.Count -gt 0) {
     $idleG = @($appGroups | Where-Object { $_.App -eq 'Idle' }) | Select-Object -First 1
     $sysG = @($appGroups | Where-Object { $_.App -eq 'System' }) | Select-Object -First 1
     $mcG = @($appGroups | Where-Object { $_.App -eq 'Memory Compression' }) | Select-Object -First 1
-    $idleTxt = 'n/a'; if ($idleG) { $idleTxt = '{0:N1}%' -f $idleG.CpuPct }
-    $sysTxt = 'n/a'; if ($sysG) { $sysTxt = '{0:N1}%' -f $sysG.CpuPct }
+    $idleTxt = 'n/a'; if ($idleG -and $idleG.CpuKnown) { $idleTxt = '{0:N1}%' -f $idleG.CpuPct }
+    $sysTxt = 'n/a'; if ($sysG -and $sysG.CpuKnown) { $sysTxt = '{0:N1}%' -f $sysG.CpuPct }
     $mcTxt = 'n/a'; if ($mcG) { $mcTxt = '{0:N0} MB' -f $mcG.WSMB }
     $procLines.Add(('System / Idle / Memory Compression: Idle CPU {0} ; System {1} ; Memory Compression {2}' -f $idleTxt, $sysTxt, $mcTxt))
 
@@ -1277,16 +1307,19 @@ if ($powerSrc -eq 'Unknown') {
     } catch { }
 }
 $planGuid = ''; $planKind = ''
-$ppNow = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme (performance)'
-$planText = ''
-if ($ppNow.Ok -and $ppNow.Text.Trim()) {
-    $planText = ($ppNow.Text.Trim() -replace '\s+', ' ')
-    $gm = [regex]::Match($planText, '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-    if ($gm.Success) { $planGuid = $gm.Value.ToLowerInvariant() }
-    $planMap = @{ 'a1841308-3541-4fab-bc81-f71556f20b4a' = 'Power saver'; '381b4222-f694-41f0-9685-ff5bb260df2e' = 'Balanced'; '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' = 'High performance'; 'e9a42b02-d5df-448d-aa00-03f14749eb61' = 'Ultimate' }
-    if ($planMap.ContainsKey($planGuid)) { $planKind = $planMap[$planGuid] }
+$ppNow = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme'
+$script:PowerSchemeRes = $ppNow
+$planInfo = ConvertFrom-PowerSchemeText (Get-PowerSchemeResultText $ppNow)
+$planGuid = $planInfo.Guid
+$planKind = $planInfo.Kind
+if (-not $planKind -and $planInfo.Name -match '(?i)^power saver$') { $planKind = 'Power saver' }
+$planDisplay = $planInfo.Display
+if (-not $planDisplay) {
+    $whyPlan = [string]$ppNow.Error
+    if (-not $whyPlan.Trim()) { $whyPlan = 'no output from powercfg' }
+    $planDisplay = 'unavailable ({0})' -f (Short $whyPlan 80)
 }
-$perfLines.Add(('   Power source           : {0}     Active plan: {1}' -f $powerSrc, $(if ($planText) { if ($planKind) { "$planKind ($planGuid)" } else { Short $planText 90 } } else { 'unavailable' })))
+$perfLines.Add(('   Power source           : {0}     Active plan: {1}' -f $powerSrc, $planDisplay))
 
 $thermalC = $null
 if ($isAdmin) {
@@ -1537,7 +1570,7 @@ if ($swRes.Ok -and -not (([string]$swRes.Error).Trim() -and @($swRes.Output | Wh
         @{ Cat = 'ADWARE'; Label = 'Bundled adware'; Rx = '(?i)\b(Search Protect|Conduit|Ask Toolbar|Babylon|SweetIM|Coupon ?Printer|ShopAtHome|PriceGong|Web ?Companion|BrowseFox|CrossRider|Mindspark|Spigot|Wajam|Trovi|MyWebSearch|Media ?Buzz|Fun ?Moods|Optimizer ?Pro)\b' }
         @{ Cat = 'OEM'; Label = 'OEM bloat'; Rx = '(?i)\b(McAfee|Norton|WildTangent|Candy Crush|Booking\.com|ExpressVPN|Dropbox promotion|TikTok|Spotify|Disney\+|Facebook|Instagram|Dolby Access|CyberLink|PowerDirector|PhotoDirector|SupportAssist|My ?Dell|Dell Customer Connect|HP (JumpStart|Documentation|Support Assistant|Smart)|Lenovo (Vantage|Utility|Now)|MSI (Dragon Center|Center)|Armoury Crate|Killer (Control Center|Performance Suite)|Realtek Audio Console)\b' }
         @{ Cat = 'AV'; Label = 'Antivirus'; Rx = '(?i)\b(Windows Defender|Microsoft Defender|McAfee|Norton|Symantec|Avast|AVG|Avira|Bitdefender|Kaspersky|ESET|Malwarebytes|Sophos|Trend Micro|Webroot|Panda|G ?DATA|F-Secure|TotalAV|Total ?Defense|ZoneAlarm|VIPRE|Comodo|BullGuard|Emsisoft|SentinelOne|CrowdStrike|Cylance)\b' }
-        @{ Cat = 'RMM'; Label = 'RMM / remote access'; Rx = '(?i)\b(TeamViewer|AnyDesk|ScreenConnect|ConnectWise|Splashtop|LogMeIn|GoToMyPC|GoTo Resolve|RustDesk|NinjaOne|NinjaRMM|N-able|N-central|Take Control|Kaseya|Datto|Atera|Syncro|Pulseway|Action1|RemotePC|Chrome Remote Desktop|VNC|MeshCentral)\b' }
+        @{ Cat = 'RMM'; Label = 'RMM / remote access'; Rx = '(?i)\b(TeamViewer|AnyDesk|ScreenConnect|ConnectWise|Splashtop|LogMeIn|GoToMyPC|GoTo Resolve|RustDesk|NinjaOne|NinjaRMM|N-able|N-central|Take Control|Kaseya|Datto|Atera\w*|Syncro|Pulseway|Action1|RemotePC|Chrome Remote Desktop|VNC|MeshCentral)\b' }
     )
     $found = @{}
     foreach ($c in @('PUP', 'ADWARE', 'OEM', 'AV', 'RMM')) { $found[$c] = New-Object System.Collections.Generic.List[string] }
@@ -1871,10 +1904,18 @@ if (-not $blShown) {
         }
         $blShown = $true
     } else {
-        $why = $blRes.Error
-        if (-not $why) { $why = $mb.Error }
-        if (-not $why) { $why = 'no BitLocker volumes reported (Home edition or BitLocker not available)' }
-        $benchLines.Add(('   Unavailable ({0})' -f (Short $why 160)))
+        $why = [string]$blRes.Error
+        if (-not $why.Trim()) { $why = [string]$mb.Error }
+        if (-not $why.Trim()) { $why = [string]$mb.Text }
+        $denied = ($why -match '(?i)access.{0,3}denied|access is denied|denied|unauthorized|privilege|0x80041003|administrator|Exception calling "EndInvoke"')
+        if ((-not $isAdmin) -and ($denied -or -not $why.Trim() -or $why -match '(?i)Exception calling')) {
+            $benchLines.Add('   Requires Administrator (BitLocker status is not readable as Standard User)')
+        } elseif ($denied) {
+            $benchLines.Add('   Requires Administrator (access denied reading BitLocker status)')
+        } else {
+            if (-not $why.Trim()) { $why = 'no BitLocker volumes reported (Home edition or BitLocker not available)' }
+            $benchLines.Add(('   Unavailable ({0})' -f (Short ($why -replace '\s+', ' ') 160)))
+        }
     }
 }
 
@@ -2149,7 +2190,8 @@ if ($bat.Count -eq 0) {
         $benchLines.Add(('   Cycle count         : {0}' -f (Val $w.Cycles)))
     }
 }
-$pp = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme'
+# Reuse the powercfg /getactivescheme result already read for the PERFORMANCE section.
+if ($script:PowerSchemeRes) { $pp = $script:PowerSchemeRes } else { $pp = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme' }
 if ($pp.Ok -and $pp.Text.Trim()) {
     $benchLines.Add(('   Active power plan   : {0}' -f (Short ($pp.Text.Trim() -replace '\s+', ' ') 120)))
 } else {
