@@ -107,6 +107,37 @@ function Invoke-Safe {
     }
 }
 
+function Invoke-CmdSafe {
+    param([string]$Exe, [string]$Arguments = '', [int]$TimeoutSec = 10, [string]$Label = 'command')
+    $full = Join-Path $env:SystemRoot ('System32\' + $Exe)
+    if (-not (Test-Path -LiteralPath $full)) { $full = $Exe }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $full
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = $null
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            try { $p.Kill() } catch { }
+            Add-Note "$Label timed out after $TimeoutSec s (skipped)."
+            return [pscustomobject]@{ Ok = $false; Text = ''; Error = "timeout after $TimeoutSec s" }
+        }
+        $txt = $outTask.Result
+        $err = $errTask.Result
+        return [pscustomobject]@{ Ok = $true; Text = [string]$txt; Error = [string]$err }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Text = ''; Error = $_.Exception.Message }
+    } finally {
+        if ($p) { try { $p.Dispose() } catch { } }
+    }
+}
+
 function Get-RegValueSafe {
     param([string]$Path, [string]$Name)
     try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
@@ -894,9 +925,39 @@ if ($avRes.Ok -and $avRes.Output.Count -gt 0) {
     }
 }
 
+
+# Parses powercfg /getactivescheme output, e.g. "Power Scheme GUID: 381b4222-... (Balanced)".
+function ConvertFrom-PowerSchemeText {
+    param([string]$Text)
+    $guid = ''; $name = ''; $kind = ''
+    $t = ([string]$Text -replace '\s+', ' ').Trim()
+    $gm = [regex]::Match($t, '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+    if ($gm.Success) { $guid = $gm.Value.ToLowerInvariant() }
+    $nm = [regex]::Match($t, '\(([^()]*)\)\s*$')
+    if ($nm.Success) { $name = $nm.Groups[1].Value.Trim() }
+    $planMap = @{ 'a1841308-3541-4fab-bc81-f71556f20b4a' = 'Power saver'; '381b4222-f694-41f0-9685-ff5bb260df2e' = 'Balanced'; '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' = 'High performance'; 'e9a42b02-d5df-448d-aa00-03f14749eb61' = 'Ultimate' }
+    if ($planMap.ContainsKey($guid)) { $kind = $planMap[$guid] }
+    $display = ''
+    if ($name) { $display = $name; if ($guid) { $display = '{0} ({1})' -f $name, $guid } }
+    elseif ($kind) { $display = '{0} ({1})' -f $kind, $guid }
+    elseif ($guid) { $display = $guid }
+    elseif ($t) { $display = $t }
+    return [pscustomobject]@{ Guid = $guid; Name = $name; Kind = $kind; Display = $display; Raw = $t }
+}
+
+# Returns the text of a powercfg /getactivescheme result, checking stderr too.
+function Get-PowerSchemeResultText {
+    param($Res)
+    if (-not $Res) { return '' }
+    if ($Res.Ok -and ([string]$Res.Text).Trim()) { return [string]$Res.Text }
+    if ($Res.Ok -and ([string]$Res.Error) -match '(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}') { return [string]$Res.Error }
+    return ''
+}
+
 # ---------------------------------------------------------- processes -------
 Write-Host '   - Processes / resource usage'
 $procLines = New-Object System.Collections.Generic.List[string]
+$perfLines = New-Object System.Collections.Generic.List[string]
 $cpuLoad = $null
 try { $cpuLoad = [math]::Round((Get-CimInstance Win32_Processor -ErrorAction Stop | Measure-Object -Property LoadPercentage -Average).Average, 0) } catch { }
 $memUsedPct = $null
@@ -912,18 +973,770 @@ if ($os) {
 $procLines.Add(('Process Count      : {0}' -f $procs.Count))
 if ($null -ne $memUsedPct -and $memUsedPct -ge 90) { Add-Flag 'WARN' "Memory usage is high ($memUsedPct%)" }
 $procLines.Add('')
-$procLines.Add('Top 10 by RAM (Working Set):')
-$procLines.Add(('   {0,-32} {1,7} {2,10} {3,10}' -f 'Process', 'PID', 'RAM MB', 'CPU sec'))
-foreach ($p in ($procs | Sort-Object WorkingSet64 -Descending | Select-Object -First 10)) {
-    $cpuSec = ''
-    try { if ($null -ne $p.CPU) { $cpuSec = '{0:N0}' -f $p.CPU } } catch { }
-    $procLines.Add(('   {0,-32} {1,7} {2,10:N0} {3,10}' -f (Short $p.ProcessName 32), $p.Id, ($p.WorkingSet64 / 1MB), $cpuSec))
+
+# ---- v1.3.0 helpers -----------------------------------------------------------
+function Get-AppGroupName {
+    param([string]$Name)
+    $n = ([string]$Name).Trim() -replace '#\d+$', ''
+    $l = $n.ToLowerInvariant()
+    if ($l -eq 'msedge' -or $l -eq 'msedgewebview2') { return 'msedge' }
+    if ($l -eq 'teams' -or $l -eq 'ms-teams') { return 'Teams' }
+    if ($l -eq 'outlook' -or $l -eq 'olk') { return 'OUTLOOK' }
+    if ($l -eq 'chrome') { return 'chrome' }
+    if ($l -eq 'firefox') { return 'firefox' }
+    if ($l -eq 'code') { return 'Code' }
+    return $n
 }
-$procLines.Add('')
-$procLines.Add('Top 10 by cumulative CPU time:')
-$procLines.Add(('   {0,-32} {1,7} {2,10} {3,10}' -f 'Process', 'PID', 'CPU sec', 'RAM MB'))
-foreach ($p in ($procs | Where-Object { $null -ne $_.CPU } | Sort-Object CPU -Descending | Select-Object -First 10)) {
-    $procLines.Add(('   {0,-32} {1,7} {2,10:N0} {3,10:N0}' -f (Short $p.ProcessName 32), $p.Id, $p.CPU, ($p.WorkingSet64 / 1MB)))
+
+function Get-ProcSnapshot {
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $cpu = $null
+        try { if ($null -ne $p.CPU) { $cpu = [double]$p.CPU } } catch { }
+        $threads = $null
+        try { $threads = $p.Threads.Count } catch { }
+        $list.Add([pscustomobject]@{
+            Id = $p.Id; Name = [string]$p.ProcessName; CPU = $cpu
+            WS = [double]$p.WorkingSet64; Priv = [double]$p.PrivateMemorySize64
+            Handles = [int]$p.HandleCount; Threads = $threads
+        })
+    }
+    return $list
+}
+
+# Groups snapshot B by app name and computes live CPU % from the delta to snapshot A.
+function Get-AppGroups {
+    param($SnapA, $SnapB, [double]$ElapsedSec, [int]$Logical)
+    if ($Logical -lt 1) { $Logical = 1 }
+    if ($ElapsedSec -le 0) { $ElapsedSec = 1 }
+    $cpuA = @{}
+    foreach ($a in @($SnapA)) { if ($a -and $null -ne $a.CPU) { $cpuA[[int]$a.Id] = [double]$a.CPU } }
+    $groups = @{}
+    foreach ($b in @($SnapB)) {
+        if (-not $b) { continue }
+        $g = Get-AppGroupName $b.Name
+        $key = $g.ToLowerInvariant()
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = [pscustomobject]@{ App = $g; Procs = 0; PrivMB = 0.0; WSMB = 0.0; Handles = 0; CpuPct = 0.0; CpuKnown = $false }
+        }
+        $o = $groups[$key]
+        $o.Procs++
+        $o.PrivMB += $b.Priv / 1MB
+        $o.WSMB += $b.WS / 1MB
+        $o.Handles += $b.Handles
+        if ($null -ne $b.CPU -and $cpuA.ContainsKey([int]$b.Id)) {
+            $delta = [double]$b.CPU - [double]$cpuA[[int]$b.Id]
+            if ($delta -ge 0) {
+                $pct = $delta / $ElapsedSec / $Logical * 100
+                if ($pct -gt 100) { $pct = 100 }
+                $o.CpuPct += $pct
+                $o.CpuKnown = $true
+            }
+        }
+    }
+    return @($groups.Values)
+}
+
+function Get-StartupApprovedState {
+    param($Bytes)
+    if ($null -eq $Bytes) { return 'enabled' }
+    try {
+        $arr = @($Bytes)
+        if ($arr.Count -eq 0) { return 'enabled' }
+        $first = [int]$arr[0]
+        if ($first -eq 2 -or $first -eq 6) { return 'enabled' }
+        if ($first -eq 3 -or $first -eq 7) { return 'disabled' }
+        return 'unknown'
+    } catch { return 'unknown' }
+}
+
+# Returns the disk media kind ('HDD', 'SSD' or 'unknown') for a physical disk index.
+function Get-DiskMediaKind {
+    param($Index, $PhysDisks, $DiskDrives)
+    $idx = [string]$Index
+    foreach ($p in @($PhysDisks)) {
+        if ($p -and ([string]$p.DeviceId) -eq $idx) {
+            $m = [string]$p.MediaType
+            if ($m -eq 'HDD' -or $m -eq '3') { return 'HDD' }
+            if ($m -eq 'SSD' -or $m -eq '4') { return 'SSD' }
+            if ([string]$p.BusType -match '(?i)NVMe' -or [string]$p.BusType -eq '17') { return 'SSD' }
+        }
+    }
+    foreach ($d in @($DiskDrives)) {
+        if ($d -and ([string]$d.Index) -eq $idx) {
+            $m = [string]$d.MediaType
+            if ($m -match '(?i)SSD|Solid') { return 'SSD' }
+            if ($m -match '(?i)Fixed hard disk') { return 'HDD' }
+        }
+    }
+    return 'unknown'
+}
+
+function Get-QueueThreshold {
+    param([string]$Media)
+    if ($Media -eq 'HDD') { return 4 }
+    return 8
+}
+function Get-LatencyThresholdMs {
+    param([string]$Media)
+    if ($Media -eq 'HDD') { return 100 }
+    return 50
+}
+
+# ---- 2.0 shared ~1 s sampling window ------------------------------------------
+$diskDriveList = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue)
+$logicalCpu = 1
+try { $logicalCpu = [int][Environment]::ProcessorCount } catch { }
+$snapA = $null; $snapB = $null; $elapsedSample = 1.0; $sampleOk = $false
+try { $snapA = Get-ProcSnapshot } catch { }
+$swSample = [Diagnostics.Stopwatch]::StartNew()
+$perfScript = {
+    $res = [ordered]@{}
+    try { $res.Disk = @(Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -ErrorAction Stop | Select-Object Name, PercentDiskTime, PercentIdleTime, CurrentDiskQueueLength, AvgDiskQueueLength, AvgDiskSecPerRead, AvgDiskSecPerWrite, DiskBytesPersec) } catch { $res.DiskErr = $_.Exception.Message }
+    try { $res.Proc = @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop | Select-Object Name, IDProcess, IODataBytesPersec) } catch { $res.ProcErr = $_.Exception.Message }
+    try { $res.Mem = @(Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop | Select-Object CommittedBytes, CommitLimit, AvailableMBytes, PagesPersec, PageReadsPersec, PoolNonpagedBytes, PoolPagedBytes, CacheBytes) } catch { $res.MemErr = $_.Exception.Message }
+    try { $res.CpuInfo = @(Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -ErrorAction Stop | Where-Object { $_.Name -eq '_Total' -or $_.Name -eq '0,_Total' } | Select-Object Name, PercentProcessorPerformance, ProcessorFrequency, PercentofMaximumFrequency, PercentProcessorUtility) } catch { $res.CpuErr = $_.Exception.Message }
+    [pscustomobject]$res
+}
+# No WMI perf-counter warm-up inside this window: in a live PS 5.1 run the warm-up timed out after 6 s
+# and stretched the 1 s CPU sample to 7.1 s. PerfFormattedData values are current values, so the single
+# read right after snapshot B is enough.
+Start-Sleep -Milliseconds 1000
+try { $snapB = Get-ProcSnapshot } catch { }
+$swSample.Stop()
+$elapsedSample = $swSample.Elapsed.TotalSeconds
+$perfRes = Invoke-Safe -TimeoutSec 6 -Label 'Performance counters' -Script $perfScript
+$perf = $null
+if ($perfRes.Ok -and $perfRes.Output.Count -gt 0) { $perf = $perfRes.Output[0] }
+if ($snapA -and $snapB -and @($snapB).Count -gt 0) { $sampleOk = $true }
+if (-not $snapB -or @($snapB).Count -eq 0) { $snapB = $procs | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Name = [string]$_.ProcessName; CPU = $null; WS = [double]$_.WorkingSet64; Priv = [double]$_.PrivateMemorySize64; Handles = [int]$_.HandleCount; Threads = $null } } }
+
+# ---- 2.1 grouped app tables -----------------------------------------------------
+$appGroups = @()
+try { $appGroups = @(Get-AppGroups -SnapA $snapA -SnapB $snapB -ElapsedSec $elapsedSample -Logical $logicalCpu) } catch { Add-Note ("Grouped process summary failed: {0}" -f (Short $_.Exception.Message 120)) }
+$totalRamBytes = 0
+if ($cs) { try { $totalRamBytes = [double]$cs.TotalPhysicalMemory } catch { } }
+
+if ($sampleOk -and $appGroups.Count -gt 0) {
+    $procLines.Add(('Top 12 apps by memory (grouped by process name, {0:N1} s live CPU sample):' -f $elapsedSample))
+    $procLines.Add(('   {0,-32} {1,6} {2,12} {3,15} {4,9} {5,13}' -f 'App', 'Procs', 'Private MB', 'WorkingSet MB', 'Handles', 'CPU % (live)'))
+    foreach ($g in ($appGroups | Sort-Object PrivMB -Descending | Select-Object -First 12)) {
+        $procLines.Add(('   {0,-32} {1,6} {2,12:N0} {3,15:N0} {4,9:N0} {5,13:N1}' -f (Short $g.App 32), $g.Procs, $g.PrivMB, $g.WSMB, $g.Handles, $g.CpuPct))
+    }
+    $procLines.Add('')
+    $procLines.Add(('Top 10 apps by live CPU % ({0:N1} s sample):' -f $elapsedSample))
+    $procLines.Add(('   {0,-32} {1,6} {2,13} {3,12}' -f 'App', 'Procs', 'CPU % (live)', 'Private MB'))
+    $cpuTop = @($appGroups | Where-Object { $_.App -notmatch '^(Idle|_Total)$' } | Sort-Object CpuPct -Descending | Select-Object -First 10)
+    foreach ($g in $cpuTop) {
+        $procLines.Add(('   {0,-32} {1,6} {2,13:N1} {3,12:N0}' -f (Short $g.App 32), $g.Procs, $g.CpuPct, $g.PrivMB))
+    }
+    $idleG = @($appGroups | Where-Object { $_.App -eq 'Idle' }) | Select-Object -First 1
+    $sysG = @($appGroups | Where-Object { $_.App -eq 'System' }) | Select-Object -First 1
+    $mcG = @($appGroups | Where-Object { $_.App -eq 'Memory Compression' }) | Select-Object -First 1
+    $idleTxt = 'n/a'; if ($idleG -and $idleG.CpuKnown) { $idleTxt = '{0:N1}%' -f $idleG.CpuPct }
+    $sysTxt = 'n/a'; if ($sysG -and $sysG.CpuKnown) { $sysTxt = '{0:N1}%' -f $sysG.CpuPct }
+    $mcTxt = 'n/a'; if ($mcG) { $mcTxt = '{0:N0} MB' -f $mcG.WSMB }
+    $procLines.Add(('System / Idle / Memory Compression: Idle CPU {0} ; System {1} ; Memory Compression {2}' -f $idleTxt, $sysTxt, $mcTxt))
+
+    # flags: one app group memory / CPU share, memory compression
+    foreach ($g in $appGroups) {
+        if ($totalRamBytes -gt 0 -and $g.App -notmatch '^(Idle|System|Memory Compression)$') {
+            $share = 100 * ($g.PrivMB * 1MB) / $totalRamBytes
+            if ($share -ge 40) { Add-Flag 'INFO' ("App '{0}' uses {1:N0}% of total RAM (private bytes, {2} process(es))" -f $g.App, $share, $g.Procs) }
+        }
+        if ($g.CpuPct -ge 50 -and $g.App -notmatch '^(Idle|System|_Total)$') {
+            Add-Flag 'INFO' ("App '{0}' used {1:N0}% CPU during the live sample" -f $g.App, $g.CpuPct)
+        }
+    }
+    if ($mcG -and $totalRamBytes -gt 0) {
+        $mcBytes = $mcG.WSMB * 1MB
+        if ($mcBytes -ge 1.5GB -or ($mcBytes / $totalRamBytes) -ge 0.10) {
+            Add-Flag 'INFO' ("Memory Compression is using {0:N0} MB ({1:N0}% of RAM) - sign of memory pressure" -f $mcG.WSMB, (100 * $mcBytes / $totalRamBytes))
+        }
+    }
+} else {
+    $procLines.Add('Top 10 by RAM (Working Set) (cumulative CPU seconds - live sample unavailable):')
+    $procLines.Add(('   {0,-32} {1,7} {2,10} {3,10}' -f 'Process', 'PID', 'RAM MB', 'CPU sec'))
+    foreach ($p in ($procs | Sort-Object WorkingSet64 -Descending | Select-Object -First 10)) {
+        $cpuSec = ''
+        try { if ($null -ne $p.CPU) { $cpuSec = '{0:N0}' -f $p.CPU } } catch { }
+        $procLines.Add(('   {0,-32} {1,7} {2,10:N0} {3,10}' -f (Short $p.ProcessName 32), $p.Id, ($p.WorkingSet64 / 1MB), $cpuSec))
+    }
+    $procLines.Add('')
+    $procLines.Add('Top 10 by cumulative CPU time (cumulative CPU seconds - live sample unavailable):')
+    $procLines.Add(('   {0,-32} {1,7} {2,10} {3,10}' -f 'Process', 'PID', 'CPU sec', 'RAM MB'))
+    foreach ($p in ($procs | Where-Object { $null -ne $_.CPU } | Sort-Object CPU -Descending | Select-Object -First 10)) {
+        $procLines.Add(('   {0,-32} {1,7} {2,10:N0} {3,10:N0}' -f (Short $p.ProcessName 32), $p.Id, $p.CPU, ($p.WorkingSet64 / 1MB)))
+    }
+}
+
+# ------------------------------------------------ performance / slow-PC -----
+Write-Host '   - Performance / slow-PC checks'
+
+# ---- 2.2 disk activity ----------------------------------------------------------
+$physDisks = @()
+if ($pdRes -and $pdRes.Ok) { $physDisks = @($pdRes.Output | Where-Object { $_ }) }
+$topIoName = ''
+$perfLines.Add('Disk activity (physical disks, ~1 s sample):')
+$diskPerf = @()
+if ($perf -and $perf.Disk) { $diskPerf = @($perf.Disk | Where-Object { $_ }) }
+if ($diskPerf.Count -gt 0) {
+    $perfLines.Add(('   {0,-12} {1,8} {2,10} {3,15} {4,9} {5,9} {6,8}   {7}' -f 'Disk', 'Active%', '%DiskTime', 'Queue(cur/avg)', 'Read ms', 'Write ms', 'MB/s', 'Media'))
+    foreach ($d in ($diskPerf | Sort-Object { if ($_.Name -eq '_Total') { 'zzz' } else { [string]$_.Name } })) {
+        $diskIdx = $null
+        if ([string]$d.Name -match '^(\d+)') { $diskIdx = $Matches[1] }
+        $media = 'n/a'
+        if ($null -ne $diskIdx) { $media = Get-DiskMediaKind -Index $diskIdx -PhysDisks $physDisks -DiskDrives $diskDriveList }
+        $isUsbDisk = $false
+        foreach ($p in $physDisks) { if ($p -and ([string]$p.DeviceId) -eq ([string]$diskIdx) -and ([string]$p.BusType -match '(?i)USB' -or [string]$p.BusType -eq '7')) { $isUsbDisk = $true } }
+        $active = $null
+        try { if ($null -ne $d.PercentIdleTime) { $active = 100 - [double]$d.PercentIdleTime; if ($active -lt 0) { $active = 0 } } } catch { }
+        $dt = $null; try { $dt = [double]$d.PercentDiskTime } catch { }
+        $dtTxt = 'n/a'; if ($null -ne $dt) { if ($dt -gt 100) { $dtTxt = '>100' } else { $dtTxt = '{0:N1}' -f $dt } }
+        $rMs = $null; $wMs = $null
+        try { $rMs = [double]$d.AvgDiskSecPerRead * 1000 } catch { }
+        try { $wMs = [double]$d.AvgDiskSecPerWrite * 1000 } catch { }
+        $mbs = $null; try { $mbs = [double]$d.DiskBytesPersec / 1MB } catch { }
+        $qTxt = '{0} / {1:N1}' -f (Val $d.CurrentDiskQueueLength), [double]$d.AvgDiskQueueLength
+        $perfLines.Add(('   {0,-12} {1,8} {2,10} {3,15} {4,9} {5,9} {6,8}   {7}' -f (Short $d.Name 12), $(if ($null -ne $active) { '{0:N1}' -f $active } else { 'n/a' }), $dtTxt, $qTxt, $(if ($null -ne $rMs) { '{0:N1}' -f $rMs } else { 'n/a' }), $(if ($null -ne $wMs) { '{0:N1}' -f $wMs } else { 'n/a' }), $(if ($null -ne $mbs) { '{0:N1}' -f $mbs } else { 'n/a' }), $media))
+        if ([string]$d.Name -ne '_Total' -and -not $isUsbDisk) {
+            if (($null -ne $active -and $active -ge 90) -or ($null -ne $dt -and $dt -ge 90)) {
+                $script:DiskBusy = [string]$d.Name
+            }
+            try {
+                $q = [double]$d.CurrentDiskQueueLength
+                if ($q -ge (Get-QueueThreshold $media)) { Add-Flag 'WARN' ("Disk {0} queue length {1} (threshold {2} for {3}) - disk is backed up" -f $d.Name, $q, (Get-QueueThreshold $media), $media) }
+            } catch { }
+            $latMax = Get-LatencyThresholdMs $media
+            if (($null -ne $rMs -and $rMs -ge $latMax) -or ($null -ne $wMs -and $wMs -ge $latMax)) {
+                Add-Flag 'WARN' ("Disk {0} latency high (read {1:N0} ms, write {2:N0} ms; threshold {3} ms for {4})" -f $d.Name, $rMs, $wMs, $latMax, $media)
+            }
+        }
+    }
+} else {
+    $why = ''
+    if ($perf -and $perf.DiskErr) { $why = [string]$perf.DiskErr } elseif (-not $perfRes.Ok) { $why = [string]$perfRes.Error }
+    if (-not $why.Trim()) { $why = 'no data returned' }
+    $perfLines.Add(('   Disk performance counters unavailable ({0}) - perf counters may be disabled/corrupted (lodctr /R rebuilds them)' -f (Short $why 140)))
+}
+
+$procIo = @()
+if ($perf -and $perf.Proc) { $procIo = @($perf.Proc | Where-Object { $_ -and $_.Name -ne '_Total' -and $_.Name -ne 'Idle' }) }
+$perfLines.Add('Top 8 processes by I/O rate (incl. non-disk I/O):')
+if ($procIo.Count -gt 0) {
+    $ioGroups = @{}
+    foreach ($p in $procIo) {
+        $n = ([string]$p.Name) -replace '#\d+$', ''
+        $k = $n.ToLowerInvariant()
+        if (-not $ioGroups.ContainsKey($k)) { $ioGroups[$k] = [pscustomobject]@{ Name = $n; Bps = 0.0 } }
+        try { $ioGroups[$k].Bps += [double]$p.IODataBytesPersec } catch { }
+    }
+    $ioTop = @($ioGroups.Values | Sort-Object Bps -Descending | Select-Object -First 8)
+    foreach ($g in $ioTop) { $perfLines.Add(('   {0,-24} {1,8:N1} MB/s' -f (Short $g.Name 24), ($g.Bps / 1MB))) }
+    if ($ioTop.Count -gt 0 -and $ioTop[0].Bps -gt 0) { $topIoName = $ioTop[0].Name }
+} else {
+    $perfLines.Add('   Process I/O counters unavailable.')
+}
+if ($script:DiskBusy) {
+    $extra = ''
+    if ($topIoName) { $extra = " - top I/O process: $topIoName" }
+    Add-Flag 'WARN' ("Disk {0} was 90%+ busy during the sample{1}" -f $script:DiskBusy, $extra)
+}
+$perfLines.Add('')
+
+# ---- 2.6 memory commit, paging, pools, handles --------------------------------
+$perfLines.Add('Memory commit / paging / kernel pools:')
+$memPerf = $null
+if ($perf -and $perf.Mem) { $memPerf = @($perf.Mem | Where-Object { $_ }) | Select-Object -First 1 }
+if ($memPerf) {
+    $commitPct = $null
+    try { if ([double]$memPerf.CommitLimit -gt 0) { $commitPct = [math]::Round(100 * [double]$memPerf.CommittedBytes / [double]$memPerf.CommitLimit, 1) } } catch { }
+    $perfLines.Add(('   Committed           : {0} of {1} ({2}%)' -f (Fmt-GB $memPerf.CommittedBytes), (Fmt-GB $memPerf.CommitLimit), (Val $commitPct)))
+    $perfLines.Add(('   Available RAM       : {0} MB' -f (Val $memPerf.AvailableMBytes)))
+    $perfLines.Add(('   Pages/sec           : {0}  (hard page reads/sec {1})' -f (Val $memPerf.PagesPersec), (Val $memPerf.PageReadsPersec)))
+    $npMB = $null; $pMB = $null
+    try { $npMB = [double]$memPerf.PoolNonpagedBytes / 1MB } catch { }
+    try { $pMB = [double]$memPerf.PoolPagedBytes / 1MB } catch { }
+    $perfLines.Add(('   Kernel pools        : non-paged {0} MB, paged {1} MB' -f $(if ($null -ne $npMB) { '{0:N0}' -f $npMB } else { 'n/a' }), $(if ($null -ne $pMB) { '{0:N0}' -f $pMB } else { 'n/a' })))
+    if ($null -ne $commitPct -and $commitPct -ge 90) { Add-Flag 'WARN' ("Commit charge is {0}% of the commit limit - memory is overcommitted" -f $commitPct) }
+    try {
+        $avail = [double]$memPerf.AvailableMBytes
+        $totalMB = $totalRamBytes / 1MB
+        if ($avail -lt 512 -or ($totalMB -gt 0 -and $avail -lt 0.10 * $totalMB)) { Add-Flag 'WARN' ("Only {0:N0} MB of RAM is available - low available memory" -f $avail) }
+    } catch { }
+    try {
+        $pps = [double]$memPerf.PagesPersec
+        if ($pps -ge 1000) { Add-Flag 'WARN' ("Paging rate {0:N0} pages/sec during the sample" -f $pps) }
+        elseif ($pps -ge 500) { Add-Flag 'INFO' ("Paging rate {0:N0} pages/sec during the sample" -f $pps) }
+    } catch { }
+    if ($null -ne $npMB) {
+        if ($npMB -ge 1024) { Add-Flag 'WARN' ("Non-paged kernel pool is {0:N0} MB - possible driver leak" -f $npMB) }
+        elseif ($npMB -ge 500) { Add-Flag 'INFO' ("Non-paged kernel pool is {0:N0} MB" -f $npMB) }
+    }
+} else {
+    $why = ''
+    if ($perf -and $perf.MemErr) { $why = [string]$perf.MemErr } elseif (-not $perfRes.Ok) { $why = [string]$perfRes.Error }
+    if (-not $why.Trim()) { $why = 'no data returned' }
+    $perfLines.Add(('   Unavailable ({0})' -f (Short $why 140)))
+}
+$snapList = @($snapB | Where-Object { $_ })
+$totalHandles = 0
+foreach ($p in $snapList) { $totalHandles += [int]$p.Handles }
+$perfLines.Add(('   Total process handles: {0:N0}' -f $totalHandles))
+$perfLines.Add('   Top 5 processes by handle count:')
+foreach ($p in ($snapList | Sort-Object Handles -Descending | Select-Object -First 5)) {
+    $perfLines.Add(('      {0,-32} PID {1,-7} {2,9:N0}' -f (Short $p.Name 32), $p.Id, $p.Handles))
+}
+$threadList = @($snapList | Where-Object { $null -ne $_.Threads })
+if ($threadList.Count -gt 0) {
+    $perfLines.Add(('   Top 3 processes by thread count: ' + ((@($threadList | Sort-Object Threads -Descending | Select-Object -First 3) | ForEach-Object { '{0} ({1})' -f $_.Name, $_.Threads }) -join ', ')))
+}
+foreach ($p in $snapList) {
+    if ($p.Handles -ge 25000) { Add-Flag 'WARN' ("Process {0} (PID {1}) has {2:N0} handles - possible handle leak" -f $p.Name, $p.Id, $p.Handles) }
+    elseif ($p.Handles -ge 15000) { Add-Flag 'INFO' ("Process {0} (PID {1}) has {2:N0} handles" -f $p.Name, $p.Id, $p.Handles) }
+}
+$perfLines.Add('')
+
+# ---- 2.5 CPU clock / throttling / power source --------------------------------
+$perfLines.Add('CPU performance / throttling:')
+$cpuInfo = $null
+if ($perf -and $perf.CpuInfo) {
+    $cpuInfo = @($perf.CpuInfo | Where-Object { $_ -and $_.Name -eq '_Total' }) | Select-Object -First 1
+    if (-not $cpuInfo) { $cpuInfo = @($perf.CpuInfo | Where-Object { $_ }) | Select-Object -First 1 }
+}
+$pctPerf = $null; $nomMHz = $null; $effMHz = $null; $pctMax = $null
+if ($cpuInfo) {
+    try { $pctPerf = [double]$cpuInfo.PercentProcessorPerformance } catch { }
+    try { $nomMHz = [double]$cpuInfo.ProcessorFrequency } catch { }
+    try { $pctMax = [double]$cpuInfo.PercentofMaximumFrequency } catch { }
+    if ($null -ne $pctPerf -and $null -ne $nomMHz -and $nomMHz -gt 0) { $effMHz = $nomMHz * $pctPerf / 100 }
+}
+$maxClock = $null
+try { $maxClock = ($cpu | Measure-Object -Property MaxClockSpeed -Maximum).Maximum } catch { }
+$perfLines.Add(('   Nominal frequency      : {0} MHz   (Win32 max clock {1} MHz)' -f $(if ($nomMHz) { '{0:N0}' -f $nomMHz } else { 'n/a' }), (Val $maxClock)))
+if ($null -ne $pctPerf) {
+    $perfLines.Add(('   Current performance    : {0:N0}% of nominal  (~{1} MHz effective), {2}% of maximum' -f $pctPerf, $(if ($null -ne $effMHz) { '{0:N0}' -f $effMHz } else { 'n/a' }), (Val $pctMax)))
+} else {
+    $curClock = $null
+    try { $curClock = ($cpu | Select-Object -First 1).CurrentClockSpeed } catch { }
+    $perfLines.Add(('   Current performance    : counters unavailable; Win32 current clock {0} MHz (often reports base/max, not real throttling)' -f (Val $curClock)))
+}
+$perfLines.Add(('   CPU load (snapshot)    : {0}%' -f (Val $cpuLoad)))
+
+$powerSrc = 'Unknown'
+try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+    $pls = [string][System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus
+    if ($pls -eq 'Online') { $powerSrc = 'AC' } elseif ($pls -eq 'Offline') { $powerSrc = 'Battery' }
+} catch { }
+if ($powerSrc -eq 'Unknown') {
+    try {
+        $bats = @(Get-CimInstance Win32_Battery -ErrorAction Stop)
+        if ($bats.Count -eq 0) { $powerSrc = 'AC' }
+        elseif ([int]$bats[0].BatteryStatus -eq 1) { $powerSrc = 'Battery' }
+        elseif ([int]$bats[0].BatteryStatus -eq 2) { $powerSrc = 'AC' }
+    } catch { }
+}
+$planGuid = ''; $planKind = ''
+$ppNow = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme'
+$script:PowerSchemeRes = $ppNow
+$planInfo = ConvertFrom-PowerSchemeText (Get-PowerSchemeResultText $ppNow)
+$planGuid = $planInfo.Guid
+$planKind = $planInfo.Kind
+if (-not $planKind -and $planInfo.Name -match '(?i)^power saver$') { $planKind = 'Power saver' }
+$planDisplay = $planInfo.Display
+if (-not $planDisplay) {
+    $whyPlan = [string]$ppNow.Error
+    if (-not $whyPlan.Trim()) { $whyPlan = 'no output from powercfg' }
+    $planDisplay = 'unavailable ({0})' -f (Short $whyPlan 80)
+}
+$perfLines.Add(('   Power source           : {0}     Active plan: {1}' -f $powerSrc, $planDisplay))
+
+$thermalC = $null
+if ($isAdmin) {
+    $thRes = Invoke-Safe -TimeoutSec 5 -Label 'ACPI thermal zone' -Script {
+        Get-CimInstance -Namespace 'root\wmi' -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop | Select-Object InstanceName, CurrentTemperature
+    }
+    if ($thRes.Ok) {
+        $temps = @()
+        foreach ($z in @($thRes.Output | Where-Object { $_ })) {
+            try {
+                $c = [double]$z.CurrentTemperature / 10 - 273.15
+                if ($c -gt 0 -and $c -lt 125) { $temps += $c }
+            } catch { }
+        }
+        if ($temps.Count -gt 0) { $thermalC = ($temps | Measure-Object -Maximum).Maximum }
+    }
+}
+if ($null -ne $thermalC) { $perfLines.Add(('   ACPI thermal zone      : {0:N1} C' -f $thermalC)) }
+else { $perfLines.Add(('   ACPI thermal zone      : not reported{0}' -f $(if (-not $isAdmin) { ' (may require Administrator)' } else { '' }))) }
+
+if ($null -ne $pctPerf -and $powerSrc -eq 'AC' -and $pctPerf -lt 50) { Add-Flag 'WARN' ("CPU performance is {0:N0}% of nominal while on AC - stuck low clock, PROCHOT throttling, or power/charger problem" -f $pctPerf) }
+if ($null -ne $effMHz -and $powerSrc -eq 'AC' -and $effMHz -lt 800) { Add-Flag 'WARN' ("Effective CPU clock is about {0:N0} MHz while on AC" -f $effMHz) }
+if ($powerSrc -eq 'Battery' -and $null -ne $pctPerf -and $pctPerf -lt 80) { Add-Flag 'INFO' ("Running on battery with CPU performance {0:N0}% of nominal - battery throttling is expected" -f $pctPerf) }
+if ($planKind -eq 'Power saver') {
+    if ($powerSrc -eq 'AC' -and $null -ne $pctPerf -and $pctPerf -lt 50) { Add-Flag 'WARN' 'Power saver plan is active and CPU performance is below 50% on AC' }
+    else { Add-Flag 'INFO' 'Active power plan is Power saver' }
+}
+if ($null -ne $thermalC) {
+    if ($thermalC -ge 95) { Add-Flag 'WARN' ("ACPI thermal zone {0:N0} C - thermal throttling likely" -f $thermalC) }
+    elseif ($thermalC -ge 85) { Add-Flag 'INFO' ("ACPI thermal zone {0:N0} C" -f $thermalC) }
+}
+$perfLines.Add('')
+
+# ---- 2.3 startup items ----------------------------------------------------------
+$startupScript = {
+    $items = New-Object System.Collections.Generic.List[object]
+    $notes = New-Object System.Collections.Generic.List[string]
+    function Read-Approved {
+        param([string]$Path)
+        $h = @{}
+        try {
+            $k = Get-Item -LiteralPath $Path -ErrorAction Stop
+            foreach ($vn in @($k.GetValueNames())) {
+                if ($vn) { $h[$vn.ToLowerInvariant()] = $k.GetValue($vn) }
+            }
+        } catch { }
+        return $h
+    }
+    function Approved-State {
+        param($Map, [string]$Name)
+        if ($null -eq $Map -or -not $Name) { return 'enabled' }
+        $key = $Name.ToLowerInvariant()
+        if (-not $Map.ContainsKey($key)) { return 'enabled' }
+        try {
+            $arr = @($Map[$key])
+            if ($arr.Count -eq 0) { return 'enabled' }
+            $first = [int]$arr[0]
+            if ($first -eq 2 -or $first -eq 6) { return 'enabled' }
+            if ($first -eq 3 -or $first -eq 7) { return 'disabled' }
+            return 'unknown'
+        } catch { return 'unknown' }
+    }
+    function Add-RunKey {
+        param([string]$Path, [string]$ApprovedPath, [string]$Source)
+        if (-not (Test-Path -LiteralPath $Path)) { return }
+        $approved = @{}
+        if ($ApprovedPath) { $approved = Read-Approved $ApprovedPath }
+        try {
+            $k = Get-Item -LiteralPath $Path -ErrorAction Stop
+            foreach ($vn in @($k.GetValueNames())) {
+                if (-not $vn) { continue }
+                $val = ''
+                try { $val = [string]$k.GetValue($vn) } catch { }
+                $items.Add([pscustomobject]@{ Name = $vn; Command = $val; Source = $Source; State = (Approved-State $approved $vn) })
+            }
+        } catch { }
+    }
+    function Add-StartupFolder {
+        param([string]$Dir, [string]$ApprovedPath, [string]$Source)
+        if (-not $Dir -or -not (Test-Path -LiteralPath $Dir)) { return }
+        $approved = @{}
+        if ($ApprovedPath) { $approved = Read-Approved $ApprovedPath }
+        try {
+            foreach ($f in @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction Stop)) {
+                if ($f.PSIsContainer -or $f.Name -ieq 'desktop.ini') { continue }
+                $items.Add([pscustomobject]@{ Name = $f.Name; Command = $f.FullName; Source = $Source; State = (Approved-State $approved $f.Name) })
+            }
+        } catch { }
+    }
+    $sa = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
+    Add-RunKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' ('HKLM:\' + $sa + '\Run') 'HKLM Run'
+    Add-RunKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' ('HKLM:\' + $sa + '\RunOnce') 'HKLM RunOnce'
+    Add-RunKey 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run' ('HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run') 'HKLM Run (32-bit)'
+    Add-RunKey 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce' ('HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\RunOnce') 'HKLM RunOnce (32-bit)'
+    Add-RunKey 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run' '' 'HKLM Policy Run'
+    Add-RunKey 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' ('HKCU:\' + $sa + '\Run') 'HKCU Run'
+    Add-RunKey 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' ('HKCU:\' + $sa + '\RunOnce') 'HKCU RunOnce'
+    $userStartup = ''
+    try { $userStartup = [Environment]::GetFolderPath('Startup') } catch { }
+    $commonStartup = ''
+    try { $commonStartup = [Environment]::GetFolderPath('CommonStartup') } catch { }
+    Add-StartupFolder $userStartup ('HKCU:\' + $sa + '\StartupFolder') 'User Startup folder'
+    Add-StartupFolder $commonStartup ('HKLM:\' + $sa + '\StartupFolder') 'Common Startup folder'
+
+    # Other logged-on user when elevated as a different account: read only if that hive is already loaded.
+    try {
+        $logged = [string](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+        if ($logged) {
+            $loggedName = ($logged -split '\\')[-1]
+            if ($loggedName -and ($loggedName -ine $env:USERNAME)) {
+                $sid = ''
+                foreach ($pl in @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue)) {
+                    if ($pl.LocalPath -and ((Split-Path -Leaf $pl.LocalPath) -ieq $loggedName)) { $sid = [string]$pl.SID; break }
+                }
+                if ($sid -and (Test-Path -LiteralPath ('Registry::HKEY_USERS\' + $sid))) {
+                    $base = 'Registry::HKEY_USERS\' + $sid + '\Software\Microsoft\Windows\CurrentVersion'
+                    Add-RunKey ($base + '\Run') ($base + '\Explorer\StartupApproved\Run') ("Logged-on user Run ($loggedName)")
+                    Add-RunKey ($base + '\RunOnce') ($base + '\Explorer\StartupApproved\RunOnce') ("Logged-on user RunOnce ($loggedName)")
+                    $prof = ''
+                    try { $prof = [string](Get-ItemProperty -LiteralPath ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid) -ErrorAction Stop).ProfileImagePath } catch { }
+                    if ($prof) { Add-StartupFolder (Join-Path $prof 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup') ($base + '\Explorer\StartupApproved\StartupFolder') ("Logged-on user Startup folder ($loggedName)") }
+                } else {
+                    $notes.Add(("Running as '{0}' but the logged-on user is '{1}' - that user's HKCU startup entries were not read (their registry hive is not loaded)." -f $env:USERNAME, $loggedName))
+                }
+            }
+        }
+    } catch { }
+    [pscustomobject]@{ Items = $items.ToArray(); Notes = $notes.ToArray() }
+}
+$startupRes = Invoke-Safe -TimeoutSec 15 -Label 'Startup items' -Script $startupScript
+$startupData = $null
+if ($startupRes.Ok -and $startupRes.Output.Count -gt 0) { $startupData = $startupRes.Output[0] }
+$enabledStartup = 0
+$perfLines.Add('Startup items (Run keys and Startup folders; [disabled] = turned off in Task Manager):')
+if ($startupData) {
+    $sItems = @($startupData.Items | Where-Object { $_ })
+    $enabledItems = @($sItems | Where-Object { $_.State -ne 'disabled' })
+    $enabledStartup = $enabledItems.Count
+    $perfLines.Add(('   Total: {0}   Enabled: {1}   Disabled: {2}' -f $sItems.Count, $enabledStartup, @($sItems | Where-Object { $_.State -eq 'disabled' }).Count))
+    $sorted = @($sItems | Sort-Object @{ Expression = { if ($_.State -eq 'disabled') { 1 } else { 0 } } }, Source, Name)
+    $shown = 0
+    foreach ($s in $sorted) {
+        if ($shown -ge 40) { $perfLines.Add(('   ... {0} more startup items not shown' -f ($sorted.Count - 40))); break }
+        $tag = ''
+        if ($s.State -eq 'disabled') { $tag = ' [disabled]' } elseif ($s.State -eq 'unknown') { $tag = ' [state unknown]' }
+        $perfLines.Add(('   [{0}] {1}{2} : {3}' -f $s.Source, $s.Name, $tag, (Short $s.Command 110)))
+        $shown++
+    }
+    foreach ($n in @($startupData.Notes)) { if ($n) { $perfLines.Add(('   Note: {0}' -f $n)) } }
+    if ($enabledStartup -ge 12) { Add-Flag 'WARN' ("{0} enabled startup items - many startup apps can slow boot and logon" -f $enabledStartup) }
+} else {
+    $perfLines.Add(('   Unavailable ({0})' -f (Short $startupRes.Error 140)))
+}
+$perfLines.Add('')
+
+# ---- 2.3b non-Microsoft scheduled tasks -----------------------------------------
+$taskScript = {
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($t in @(Get-ScheduledTask -ErrorAction Stop)) {
+        if (-not $t) { continue }
+        if ([string]$t.TaskPath -like '\Microsoft\*') { continue }
+        if ([string]$t.State -eq 'Disabled') { continue }
+        $exe = ''
+        try { $exe = [string](@($t.Actions) | Select-Object -First 1).Execute } catch { }
+        $out.Add([pscustomobject]@{ Path = ([string]$t.TaskPath + [string]$t.TaskName); State = [string]$t.State; Execute = $exe })
+    }
+    return $out.ToArray()
+}
+$taskRes = Invoke-Safe -TimeoutSec 20 -Label 'Scheduled tasks' -Script $taskScript
+$perfLines.Add('Scheduled tasks (non-Microsoft, not disabled):')
+if ($taskRes.Ok -and -not ([string]$taskRes.Error).Trim()) {
+    $tasks = @($taskRes.Output | Where-Object { $_ } | Sort-Object Path)
+    $perfLines.Add(('   Total: {0}' -f $tasks.Count))
+    $i = 0
+    foreach ($t in $tasks) {
+        if ($i -ge 25) { $perfLines.Add(('   ... {0} more not shown' -f ($tasks.Count - 25))); break }
+        $perfLines.Add(('   {0,-60} {1,-10} {2}' -f (Short $t.Path 60), $t.State, (Short $t.Execute 70)))
+        $i++
+    }
+    if ($tasks.Count -ge 15) { Add-Flag 'INFO' ("{0} enabled non-Microsoft scheduled tasks" -f $tasks.Count) }
+} elseif ([string]$taskRes.Error -match '(?i)timed out|timeout') {
+    $perfLines.Add(('   Unavailable ({0})' -f (Short $taskRes.Error 140)))
+} else {
+    $sch = Invoke-CmdSafe -Exe 'schtasks.exe' -Arguments '/query /fo csv /nh' -TimeoutSec 20 -Label 'schtasks /query'
+    if ($sch.Ok) {
+        $names = @{}
+        foreach ($ln in ($sch.Text -split "`r?`n")) {
+            $cols = @($ln -split '","')
+            if ($cols.Count -lt 3) { continue }
+            $tn = $cols[0].Trim('"')
+            $st = $cols[2].Trim('"')
+            if ($tn -like '\Microsoft\*' -or $tn -eq 'TaskName') { continue }
+            if ($st -match '(?i)disabled') { continue }
+            $names[$tn] = $true
+        }
+        $perfLines.Add(('   Total (schtasks fallback, count only): {0}' -f $names.Count))
+        if ($names.Count -ge 15) { Add-Flag 'INFO' ("{0} enabled non-Microsoft scheduled tasks" -f $names.Count) }
+    } else {
+        $perfLines.Add(('   Unavailable ({0})' -f (Short $taskRes.Error 140)))
+    }
+}
+$perfLines.Add('')
+
+# ---- 2.4 installed software -------------------------------------------------------
+$swScript = {
+    $list = New-Object System.Collections.Generic.List[object]
+    $keys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall')
+    foreach ($kp in $keys) {
+        if (-not (Test-Path -LiteralPath $kp)) { continue }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $kp -ErrorAction SilentlyContinue)) {
+            try {
+                $p = Get-ItemProperty -LiteralPath $sub.PSPath -ErrorAction Stop
+                $name = [string]$p.DisplayName
+                if (-not $name.Trim()) { continue }
+                if ($null -ne $p.SystemComponent -and [int]$p.SystemComponent -eq 1) { continue }
+                if ([string]$p.ReleaseType -match '(?i)update|hotfix') { continue }
+                if ($name -match '(?i)^(KB\d{6,}|Security Update|Update for|Hotfix)') { continue }
+                $list.Add([pscustomobject]@{ Name = $name.Trim(); Publisher = [string]$p.Publisher; InstallDate = [string]$p.InstallDate })
+            } catch { }
+        }
+    }
+    return $list.ToArray()
+}
+$swRes = Invoke-Safe -TimeoutSec 25 -Label 'Installed software' -Script $swScript
+$avInstalledFamilies = @{}
+$perfLines.Add('Installed software (Uninstall registry keys, updates hidden):')
+if ($swRes.Ok -and -not (([string]$swRes.Error).Trim() -and @($swRes.Output | Where-Object { $_ }).Count -eq 0)) {
+    $seen = @{}
+    $apps = New-Object System.Collections.Generic.List[object]
+    foreach ($a in @($swRes.Output | Where-Object { $_ })) {
+        $k = $a.Name.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        $apps.Add($a)
+    }
+    $perfLines.Add(('   Total installed programs: {0}' -f $apps.Count))
+    $dated = @($apps | Where-Object { $_.InstallDate -match '^\d{8}$' })
+    $perfLines.Add('   15 most recently installed:')
+    if ($dated.Count -lt 5) { $perfLines.Add(('   (only {0} entries record an install date - order is approximate)' -f $dated.Count)) }
+    $ordered = @($apps | Sort-Object @{ Expression = { if ($_.InstallDate -match '^\d{8}$') { [string]$_.InstallDate } else { '' } }; Descending = $true }, Name | Select-Object -First 15)
+    foreach ($a in $ordered) {
+        $dt = 'undated'
+        if ($a.InstallDate -match '^(\d{4})(\d{2})(\d{2})$') { $dt = '{0}-{1}-{2}' -f $Matches[1], $Matches[2], $Matches[3] }
+        $perfLines.Add(('      {0,-10} {1}{2}' -f $dt, $a.Name, $(if ($a.Publisher) { '  (' + (Short $a.Publisher 40) + ')' } else { '' })))
+    }
+    $patterns = @(
+        @{ Cat = 'PUP'; Label = 'PUP / junk optimizer'; Rx = '(?i)\b(PC ?Accelerate( Pro)?|Advanced SystemCare|Driver ?Booster|Driver ?Update(r)?|DriverPack|IObit|Auslogics|CCleaner|Reimage|PC ?App ?Store|Segurazo|One ?Cleaner|MacKeeper|Restoro|MyPC ?Backup|Slimware|Slim ?Cleaner|RegClean( Pro|er)?|Wise (Care|Registry|Disk Cleaner)|Glary|Systweak|Advanced System Optimizer|PC ?Helpsoft|Driver ?Reviver)\b' }
+        @{ Cat = 'ADWARE'; Label = 'Bundled adware'; Rx = '(?i)\b(Search Protect|Conduit|Ask Toolbar|Babylon|SweetIM|Coupon ?Printer|ShopAtHome|PriceGong|Web ?Companion|BrowseFox|CrossRider|Mindspark|Spigot|Wajam|Trovi|MyWebSearch|Media ?Buzz|Fun ?Moods|Optimizer ?Pro)\b' }
+        @{ Cat = 'OEM'; Label = 'OEM bloat'; Rx = '(?i)\b(McAfee|Norton|WildTangent|Candy Crush|Booking\.com|ExpressVPN|Dropbox promotion|TikTok|Spotify|Disney\+|Facebook|Instagram|Dolby Access|CyberLink|PowerDirector|PhotoDirector|SupportAssist|My ?Dell|Dell Customer Connect|HP (JumpStart|Documentation|Support Assistant|Smart)|Lenovo (Vantage|Utility|Now)|MSI (Dragon Center|Center)|Armoury Crate|Killer (Control Center|Performance Suite)|Realtek Audio Console)\b' }
+        @{ Cat = 'AV'; Label = 'Antivirus'; Rx = '(?i)\b(Windows Defender|Microsoft Defender|McAfee|Norton|Symantec|Avast|AVG|Avira|Bitdefender|Kaspersky|ESET|Malwarebytes|Sophos|Trend Micro|Webroot|Panda|G ?DATA|F-Secure|TotalAV|Total ?Defense|ZoneAlarm|VIPRE|Comodo|BullGuard|Emsisoft|SentinelOne|CrowdStrike|Cylance)\b' }
+        @{ Cat = 'RMM'; Label = 'RMM / remote access'; Rx = '(?i)\b(TeamViewer|AnyDesk|ScreenConnect|ConnectWise|Splashtop|LogMeIn|GoToMyPC|GoTo Resolve|RustDesk|NinjaOne|NinjaRMM|N-able|N-central|Take Control|Kaseya|Datto|Atera\w*|Syncro|Pulseway|Action1|RemotePC|Chrome Remote Desktop|VNC|MeshCentral)\b' }
+    )
+    $found = @{}
+    foreach ($c in @('PUP', 'ADWARE', 'OEM', 'AV', 'RMM')) { $found[$c] = New-Object System.Collections.Generic.List[string] }
+    $rmmFamilies = @{}
+    foreach ($a in $apps) {
+        foreach ($pt in $patterns) {
+            $m = [regex]::Match($a.Name, $pt.Rx)
+            if (-not $m.Success) { continue }
+            $found[$pt.Cat].Add($a.Name)
+            $fam = $m.Groups[1].Value.ToLowerInvariant() -replace '\s+', ''
+            if ($pt.Cat -eq 'AV') {
+                if ($fam -match 'defender') { $fam = 'defender' }
+                $avInstalledFamilies[$fam] = $true
+            }
+            if ($pt.Cat -eq 'RMM') {
+                if ($fam -match '^(screenconnect|connectwise)$') { $fam = 'connectwise' }
+                if ($fam -match '^(ninjarmm|ninjaone)$') { $fam = 'ninjaone' }
+                if ($fam -match '^(n-able|n-central|takecontrol)$') { $fam = 'n-able' }
+                if ($fam -match '^(logmein|gotomypc|gotoresolve)$') { $fam = 'logmein' }
+                $rmmFamilies[$fam] = $true
+            }
+        }
+    }
+    foreach ($pt in $patterns) {
+        $names = @($found[$pt.Cat] | Select-Object -Unique)
+        if ($names.Count -gt 0) { $perfLines.Add(('   {0,-22}: {1}' -f $pt.Label, ((@($names | ForEach-Object { Short $_ 50 })) -join '; '))) }
+    }
+    $pupAll = @(@($found['PUP']) + @($found['ADWARE']) | Select-Object -Unique)
+    if ($pupAll.Count -gt 0) { Add-Flag 'WARN' ("Possible PUP / adware installed: {0}" -f ((@($pupAll | Select-Object -First 5 | ForEach-Object { Short $_ 40 })) -join '; ')) }
+    $oemOnly = @($found['OEM'] | Where-Object { $found['AV'] -notcontains $_ } | Select-Object -Unique)
+    if ($oemOnly.Count -gt 0) { Add-Flag 'INFO' ("OEM preinstalled / promo software present ({0} item(s)): {1}" -f $oemOnly.Count, ((@($oemOnly | Select-Object -First 5 | ForEach-Object { Short $_ 40 })) -join '; ')) }
+    $rmmCount = $rmmFamilies.Count
+    if ($rmmCount -ge 2) { Add-Flag 'WARN' ("{0} different RMM / remote-access families installed ({1}) - check who has remote access" -f $rmmCount, (@($rmmFamilies.Keys | Sort-Object) -join ', ')) }
+    elseif ($rmmCount -eq 1) { Add-Flag 'INFO' ("RMM / remote-access software installed: {0}" -f (@($rmmFamilies.Keys) -join ', ')) }
+} else {
+    $perfLines.Add(('   Unavailable ({0})' -f (Short $swRes.Error 140)))
+}
+$perfLines.Add('')
+
+# ---- 2.7 boot performance --------------------------------------------------------
+# NOTE: the XML property is appended from a single-quoted string so that $_ is kept literally (v1.2.0 bug).
+$bootText = 'Get-WinEvent -FilterHashtable @{ LogName = ''Microsoft-Windows-Diagnostics-Performance/Operational''; Id = 100 } -MaxEvents 5 -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ TimeCreated = ' + '$_.TimeCreated' + '; Xml = '
+$bootText = $bootText + '$_.ToXml() } }'
+$bootScript = [scriptblock]::Create($bootText)
+$bootRes = Invoke-Safe -TimeoutSec 15 -Label 'Boot performance events' -Script $bootScript
+$perfLines.Add('Boot performance (Diagnostics-Performance log):')
+$bootMs = New-Object System.Collections.Generic.List[double]
+$bootTimedOut = (-not $bootRes.Ok) -and ([string]$bootRes.Error -match '(?i)timed out|timeout')
+function Read-EventDataXml {
+    param([string]$Xml)
+    $data = @{}
+    try {
+        [xml]$x = $Xml
+        foreach ($d in @($x.Event.EventData.Data)) { if ($d -and $d.Name) { $data[[string]$d.Name] = [string]$d.'#text' } }
+    } catch { }
+    return $data
+}
+if ($bootRes.Ok -and @($bootRes.Output | Where-Object { $_ }).Count -gt 0) {
+    $bootEvents = @($bootRes.Output | Where-Object { $_ })
+    $perfLines.Add(('   {0,-19} {1,10} {2,12} {3,12}  {4}' -f 'Boot start', 'Boot s', 'Main path s', 'Post boot s', 'Reboot after install'))
+    foreach ($e in $bootEvents) {
+        $data = Read-EventDataXml ([string]$e.Xml)
+        $bt = $null
+        try { if ($data['BootTime']) { $bt = [double]$data['BootTime'] } } catch { }
+        if ($null -ne $bt) { $bootMs.Add($bt) }
+        $mp = $null; $pb = $null
+        try { if ($data['MainPathBootTime']) { $mp = [double]$data['MainPathBootTime'] / 1000 } } catch { }
+        try { if ($data['BootPostBootTime']) { $pb = [double]$data['BootPostBootTime'] / 1000 } } catch { }
+        $when = ''
+        try {
+            if ($data['BootStartTime']) { $when = ([datetime]$data['BootStartTime']).ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+            else { $when = ([datetime]$e.TimeCreated).ToString('yyyy-MM-dd HH:mm') }
+        } catch { }
+        $perfLines.Add(('   {0,-19} {1,10} {2,12} {3,12}  {4}' -f $when, $(if ($null -ne $bt) { '{0:N1}' -f ($bt / 1000) } else { 'n/a' }), $(if ($null -ne $mp) { '{0:N1}' -f $mp } else { 'n/a' }), $(if ($null -ne $pb) { '{0:N1}' -f $pb } else { 'n/a' }), (Val $data['BootIsRebootAfterInstall'])))
+    }
+    if ($bootMs.Count -gt 0) {
+        $latest = $bootMs[0]
+        $sortedMs = @($bootMs | Sort-Object)
+        $mid = [int][math]::Floor($sortedMs.Count / 2)
+        $median = $sortedMs[$mid]
+        if ($sortedMs.Count % 2 -eq 0) { $median = ($sortedMs[$mid - 1] + $sortedMs[$mid]) / 2 }
+        if ($latest -ge 90000 -or $median -ge 90000) { Add-Flag 'WARN' ("Slow boot: latest {0:N0} s, median of last {1} boots {2:N0} s" -f ($latest / 1000), $bootMs.Count, ($median / 1000)) }
+        elseif ($latest -ge 60000 -or $median -ge 60000) { Add-Flag 'INFO' ("Boot time: latest {0:N0} s, median of last {1} boots {2:N0} s" -f ($latest / 1000), $bootMs.Count, ($median / 1000)) }
+    }
+    if (-not $bootTimedOut) {
+        $degText = 'Get-WinEvent -FilterHashtable @{ LogName = ''Microsoft-Windows-Diagnostics-Performance/Operational''; Id = 101, 102, 103 } -MaxEvents 30 -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ Id = ' + '$_.Id' + '; Xml = '
+        $degText = $degText + '$_.ToXml() } }'
+        $degRes = Invoke-Safe -TimeoutSec 15 -Label 'Boot degradation events' -Script ([scriptblock]::Create($degText))
+        if ($degRes.Ok) {
+            $degGroups = @{}
+            foreach ($e in @($degRes.Output | Where-Object { $_ })) {
+                $data = Read-EventDataXml ([string]$e.Xml)
+                $nm = [string]$data['FriendlyName']
+                if (-not $nm) { $nm = [string]$data['Name'] }
+                if (-not $nm) { continue }
+                $kind = 'Other'
+                if ([int]$e.Id -eq 101) { $kind = 'App' } elseif ([int]$e.Id -eq 102) { $kind = 'Driver' } elseif ([int]$e.Id -eq 103) { $kind = 'Service' }
+                $key = '{0}|{1}' -f $kind, $nm.ToLowerInvariant()
+                if (-not $degGroups.ContainsKey($key)) { $degGroups[$key] = [pscustomobject]@{ Kind = $kind; Name = $nm; Count = 0; DegMs = 0.0 } }
+                $degGroups[$key].Count++
+                try { if ($data['DegradationTime']) { $degGroups[$key].DegMs += [double]$data['DegradationTime'] } } catch { }
+            }
+            if ($degGroups.Count -gt 0) {
+                $perfLines.Add('   Top 5 boot slowdowns (app/driver/service degradation events, last 30):')
+                foreach ($g in @($degGroups.Values | Sort-Object DegMs -Descending | Select-Object -First 5)) {
+                    $perfLines.Add(('      {0,-8} {1,-50} x{2,-3} total delay {3:N1} s' -f $g.Kind, (Short $g.Name 50), $g.Count, ($g.DegMs / 1000)))
+                }
+            } else {
+                $perfLines.Add('   No boot degradation events (101-103) recorded.')
+            }
+        }
+    }
+} elseif ([string]$bootRes.Error -match '(?i)No events were found' -or ($bootRes.Ok -and -not ([string]$bootRes.Error).Trim())) {
+    $perfLines.Add('   no boot events recorded (Fast Startup or log disabled)')
+} elseif (-not $isAdmin -or [string]$bootRes.Error -match '(?i)access|denied|unauthorized') {
+    $perfLines.Add(('   unavailable (may require Administrator): {0}' -f (Short $bootRes.Error 100)))
+} else {
+    $perfLines.Add(('   unavailable ({0})' -f (Short $bootRes.Error 120)))
+}
+$perfLines.Add('')
+
+# ---- 2.8 TEMP file count (bounded, top level only) -------------------------------
+$tempCount = 0; $tempAborted = $false
+try {
+    $swT = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($f in [System.IO.Directory]::EnumerateFileSystemEntries($env:TEMP)) {
+        $tempCount++
+        if ($tempCount -ge 20000) { break }
+        if (($tempCount % 500) -eq 0 -and $swT.ElapsedMilliseconds -gt 300) { $tempAborted = $true; break }
+    }
+    $swT.Stop()
+    $perfLines.Add(('User TEMP folder   : {0}{1} top-level items ({2})' -f $tempCount, $(if ($tempAborted) { '+' } else { '' }), $env:TEMP))
+    if ($tempCount -gt 10000) { Add-Flag 'INFO' ("User TEMP folder has {0}{1} top-level items - a large temp folder can slow apps" -f $tempCount, $(if ($tempAborted) { '+' } else { '' })) }
+} catch {
+    $perfLines.Add('User TEMP folder   : could not count items')
 }
 
 # ------------------------------------------------------------ network -------
@@ -1005,37 +1818,6 @@ elseif ($dnsRes -notlike 'OK*') { Add-Flag 'WARN' 'DNS lookup for microsoft.com 
 # v1.2.0 additions: all strictly read-only, built-in Windows tools only, each
 # external command / CIM query runs through Invoke-Safe with a hard timeout.
 $benchLines = New-Object System.Collections.Generic.List[string]
-
-function Invoke-CmdSafe {
-    param([string]$Exe, [string]$Arguments = '', [int]$TimeoutSec = 10, [string]$Label = 'command')
-    $full = Join-Path $env:SystemRoot ('System32\' + $Exe)
-    if (-not (Test-Path -LiteralPath $full)) { $full = $Exe }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $full
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $p = $null
-    try {
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            try { $p.Kill() } catch { }
-            Add-Note "$Label timed out after $TimeoutSec s (skipped)."
-            return [pscustomobject]@{ Ok = $false; Text = ''; Error = "timeout after $TimeoutSec s" }
-        }
-        $txt = $outTask.Result
-        $err = $errTask.Result
-        return [pscustomobject]@{ Ok = $true; Text = [string]$txt; Error = [string]$err }
-    } catch {
-        return [pscustomobject]@{ Ok = $false; Text = ''; Error = $_.Exception.Message }
-    } finally {
-        if ($p) { try { $p.Dispose() } catch { } }
-    }
-}
 
 # Reads the last $MaxBytes of a (possibly huge) text file without loading it all.
 # Handles UTF-8/ANSI and UTF-16 LE log files.
@@ -1122,10 +1904,18 @@ if (-not $blShown) {
         }
         $blShown = $true
     } else {
-        $why = $blRes.Error
-        if (-not $why) { $why = $mb.Error }
-        if (-not $why) { $why = 'no BitLocker volumes reported (Home edition or BitLocker not available)' }
-        $benchLines.Add(('   Unavailable ({0})' -f (Short $why 160)))
+        $why = [string]$blRes.Error
+        if (-not $why.Trim()) { $why = [string]$mb.Error }
+        if (-not $why.Trim()) { $why = [string]$mb.Text }
+        $denied = ($why -match '(?i)access.{0,3}denied|access is denied|denied|unauthorized|privilege|0x80041003|administrator|Exception calling "EndInvoke"')
+        if ((-not $isAdmin) -and ($denied -or -not $why.Trim() -or $why -match '(?i)Exception calling')) {
+            $benchLines.Add('   Requires Administrator (BitLocker status is not readable as Standard User)')
+        } elseif ($denied) {
+            $benchLines.Add('   Requires Administrator (access denied reading BitLocker status)')
+        } else {
+            if (-not $why.Trim()) { $why = 'no BitLocker volumes reported (Home edition or BitLocker not available)' }
+            $benchLines.Add(('   Unavailable ({0})' -f (Short ($why -replace '\s+', ' ') 160)))
+        }
     }
 }
 
@@ -1400,7 +2190,8 @@ if ($bat.Count -eq 0) {
         $benchLines.Add(('   Cycle count         : {0}' -f (Val $w.Cycles)))
     }
 }
-$pp = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme'
+# Reuse the powercfg /getactivescheme result already read for the PERFORMANCE section.
+if ($script:PowerSchemeRes) { $pp = $script:PowerSchemeRes } else { $pp = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme' }
 if ($pp.Ok -and $pp.Text.Trim()) {
     $benchLines.Add(('   Active power plan   : {0}' -f (Short ($pp.Text.Trim() -replace '\s+', ' ') 120)))
 } else {
@@ -1428,6 +2219,11 @@ if ($avRes.Ok -and $avRes.Output.Count -gt 0) {
 if ($enabledAv.Count -ge 2) {
     Add-Flag 'WARN' ("{0} antivirus products are enabled at the same time ({1}) - possible AV conflict" -f $enabledAv.Count, ($enabledAv -join ', '))
 }
+if ($avInstalledFamilies -and $avInstalledFamilies.Count -ge 2) {
+    $regAvAll = 0
+    if ($avRes -and $avRes.Ok) { $regAvAll = @($avRes.Output | Where-Object { $_ }).Count }
+    if ($regAvAll -le 1) { Add-Flag 'INFO' ("{0} antivirus products are installed but not all are registered with Windows Security - leftovers may slow the PC" -f $avInstalledFamilies.Count) }
+}
 $benchLines.Add('')
 
 
@@ -1442,7 +2238,7 @@ $header = New-Object System.Text.StringBuilder
 [void]$header.AppendLine(('Privilege Level : {0}' -f $privLabel))
 [void]$header.AppendLine(('PowerShell      : {0} ({1})' -f $psVer, $PSVersionTable.PSEdition))
 [void]$header.AppendLine(('Redacted        : {0}' -f [bool]$Redact))
-[void]$header.AppendLine('Collector       : Cleryc Triage v1.2.1 by Cleryc Labs (read-only; no customer settings changed)')
+[void]$header.AppendLine('Collector       : Cleryc Triage v1.3.0 by Cleryc Labs (read-only; no customer settings changed)')
 [void]$header.AppendLine('')
 [void]$header.AppendLine(('=' * 78))
 [void]$header.AppendLine('  AUTO-FLAGS SUMMARY')
@@ -1471,6 +2267,8 @@ Add-Section 'WINDOWS UPDATE / PENDING REBOOT / DEFENDER'
 foreach ($l in $updLines) { Add-L $l }
 Add-Section 'PROCESSES / RESOURCE USAGE'
 foreach ($l in $procLines) { Add-L $l }
+Add-Section 'PERFORMANCE / SLOW-PC CHECKS'
+foreach ($l in $perfLines) { Add-L $l }
 Add-Section 'NETWORK / IP / DNS / GATEWAY REACHABILITY'
 foreach ($l in $netLines) { Add-L $l }
 Add-Section 'BENCH CHECKS - BITLOCKER / JOIN / GPU / NETWORK / STORAGE LAYOUT / UPDATES / POWER / AV'
@@ -1502,6 +2300,11 @@ if ($Redact) {
     if ($env:USERNAME) { $users.Add($env:USERNAME) }
     if ($cs -and $cs.UserName) { $users.Add((($cs.UserName -split '\\')[-1])) }
     foreach ($m in [regex]::Matches($report, '(?i)[A-Z]:\\Users\\([^\\\s"''/:]+)')) { $users.Add($m.Groups[1].Value) }
+    # Profile folders whose name contains spaces (e.g. C:\Users\Bob Smith\...): take the whole component up to the next backslash
+    foreach ($m in [regex]::Matches($report, '(?i)[A-Z]:\\Users\\([^\\/\r\n"''<>|:*?]+?)(?=[\\/\r\n"'']|$)')) {
+        $comp = $m.Groups[1].Value.Trim()
+        if ($comp -match '\s') { $users.Add($comp) }
+    }
     $skip = @('Public', 'Default', 'Default User', 'All Users', 'SYSTEM', 'LOCAL SERVICE', 'NETWORK SERVICE', 'defaultuser0')
     foreach ($u in (@($users) | Where-Object { $_ } | Select-Object -Unique | Sort-Object Length -Descending)) {
         if ($u.Length -lt 3 -or $skip -contains $u) { continue }
@@ -1520,6 +2323,8 @@ if ($Redact) {
     })
     # MAC addresses
     $report = [regex]::Replace($report, '\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '[REDACTED-MAC]')
+    # User SIDs (S-1-5-21-...)
+    $report = [regex]::Replace($report, 'S-1-5-21(-\d+){3,5}', 'S-1-5-21-[REDACTED]')
 }
 
 # Cap report size (~200 KB) while keeping the summary and section beginnings

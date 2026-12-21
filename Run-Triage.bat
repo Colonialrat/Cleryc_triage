@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Cleryc Triage v1.2.1 by Cleryc Labs - Portable USB Triage Collector
+title Cleryc Triage v1.3.0 by Cleryc Labs - Portable USB Triage Collector
 cd /d "%~dp0"
 
 set "SCRIPT_DIR=%~dp0"
@@ -34,7 +34,7 @@ if defined PSARGS echo."%PSARGS%" | find /i "redact" >nul 2>&1 && set "HASREDACT
 
 echo.
 echo   ==============================================================
-echo    Cleryc Triage v1.2.1 by Cleryc Labs  ^|  Portable USB Triage Collector
+echo    Cleryc Triage v1.3.0 by Cleryc Labs  ^|  Portable USB Triage Collector
 echo   ==============================================================
 echo    This window is NOT running as Administrator.
 echo.
@@ -83,15 +83,18 @@ goto :do_elevate
 set "ELEV_ARGS=%ELEV_EXTRA% %PSARGS%"
 echo.
 echo   [Cleryc] Requesting Administrator elevation ^(accept the UAC prompt^)...
-rem The elevated PowerShell reads the collector path and arguments from inherited
-rem environment variables, which avoids fragile quoting when the USB path has spaces.
+rem The collector path and arguments are Base64-encoded (UTF-8) and embedded as string
+rem literals inside the -EncodedCommand payload. A cross-account UAC elevation (standard
+rem domain user elevating with a separate Admin account) starts the elevated process with
+rem that Admin user's fresh environment, so inherited variables such as CLERYC_PS1 would be
+rem lost. Embedding the values avoids both that and fragile quoting when paths have spaces.
 rem All arguments (for example -Redact or -OutputDir "path") are forwarded unchanged.
 rem The elevated command is passed as -EncodedCommand and keeps its window open
 rem until Enter is pressed so the saved report path and flags stay visible.
 set "CLERYC_PS=%PSHOST%"
 set "CLERYC_PS1=%PS1%"
 set "CLERYC_ARGS=%ELEV_ARGS%"
-"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "$c = '$a = @(); if ($env:CLERYC_ARGS -and $env:CLERYC_ARGS.Trim()) { $a = @([System.Management.Automation.PSParser]::Tokenize($env:CLERYC_ARGS, [ref]$null) | Where-Object { $_.Type -in @(''Command'',''CommandArgument'',''CommandParameter'',''String'',''Number'') } | ForEach-Object { $_.Content }) }; $h = @{}; $rest = @(); for ($i = 0; $i -lt $a.Count; $i++) { if ($a[$i] -ieq ''-Redact'') { $h[''Redact''] = $true } elseif ($a[$i] -ieq ''-OutputDir'' -and ($i + 1) -lt $a.Count) { $h[''OutputDir''] = $a[$i + 1]; $i++ } else { $rest += $a[$i] } }; & $env:CLERYC_PS1 @h; Write-Host ''''; Read-Host ''Press Enter to close this window'' | Out-Null'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); try { Start-Process -FilePath $env:CLERYC_PS -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -Verb RunAs -Wait -ErrorAction Stop | Out-Null; exit 0 } catch { Write-Host ('   Elevation cancelled or failed: ' + $_.Exception.Message) -ForegroundColor Yellow; exit 1 }"
+"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "$ps1B64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$env:CLERYC_PS1)); $argsB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(([string]$env:CLERYC_ARGS).Trim())); $c = '$ps1 = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $ps1B64 + ''')); $rawArgs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' + $argsB64 + ''')); $a = @(); if ($rawArgs -and $rawArgs.Trim()) { $a = @([System.Management.Automation.PSParser]::Tokenize($rawArgs, [ref]$null) | Where-Object { $_.Type -in @(''Command'',''CommandArgument'',''CommandParameter'',''String'',''Number'') } | ForEach-Object { $_.Content }) }; $h = @{}; $rest = @(); for ($i = 0; $i -lt $a.Count; $i++) { if ($a[$i] -ieq ''-Redact'') { $h[''Redact''] = $true } elseif ($a[$i] -ieq ''-OutputDir'' -and ($i + 1) -lt $a.Count) { $h[''OutputDir''] = $a[$i + 1]; $i++ } else { $rest += $a[$i] } }; if ($ps1) { & $ps1 @h }; Write-Host ''''; Read-Host ''Press Enter to close this window'' | Out-Null'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); try { Start-Process -FilePath $env:CLERYC_PS -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -Verb RunAs -Wait -ErrorAction Stop | Out-Null; exit 0 } catch { Write-Host ('   Elevation cancelled or failed: ' + $_.Exception.Message) -ForegroundColor Yellow; exit 1 }"
 if errorlevel 1 (
     echo.
     echo   Elevation did not happen. Running as Standard User instead ^(read-only^)...

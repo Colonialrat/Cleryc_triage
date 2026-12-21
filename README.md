@@ -1,6 +1,6 @@
 # Cleryc Triage
 
-Current version: **v1.2.1**
+Current version: **v1.3.0**
 
 **Cleryc Triage by Cleryc Labs** is a portable, read-only Windows & Linux diagnostic collector for the tech bench. Put it on a USB drive, plug the drive into a sick PC (Windows, or an unbootable PC booted from a Linux Mint Live USB), and it gathers diagnostics into one compact `triage-report-*.txt` file (about 50-200 KB) in the `reports/` folder.
 
@@ -55,8 +55,28 @@ Options: `--mount-ntfs` / `--no-mount-ntfs` (skip the question about the read-on
 - Network basics: adapters, reachability, DNS
 - Bench checks (Windows): BitLocker status (no recovery keys), domain/Entra join, GPU TDR events, proxy/Wi-Fi/down adapters, partition style/EFI/pagefile, VMD/RST/RAID, Windows Update and CBS health, battery and power plan, antivirus conflicts
 - Linux: dmesg, journal errors, SMART, dmidecode, thermal data, and (optionally) a read-only look at Windows NTFS partitions
+- Performance / slow-PC checks (Windows, v1.3.0): app memory and live CPU grouped by app, disk activity/queue/latency and top I/O processes, memory commit, paging, kernel pools and handle counts, CPU clock/throttling, power source and plan, thermal zone, startup items, non-Microsoft scheduled tasks, installed software (PUP, OEM, antivirus, remote-access tools), and boot performance
 
 Every report starts with **auto-flags** (low disk space, unhealthy disks, recent BSODs, hardware errors, and similar) so the most likely problems are visible first. See `README.txt` for the full quick-start guide.
+
+## What's new in v1.3.0
+
+Slow PC / software performance diagnostics (Windows):
+
+- **Processes / resource usage** now groups processes by app (Chrome, Edge + WebView2, Firefox, Teams, VS Code, Outlook) and shows the top 12 apps by private memory and the top 10 apps by **live CPU %**, measured over a shared ~1 second sample. If the live sample is unavailable, the old cumulative CPU tables are shown and labeled as such.
+- New **PERFORMANCE / SLOW-PC CHECKS** section:
+  - Disk activity per physical disk: active %, disk time, queue length, read/write latency, MB/s and media type (HDD/SSD), plus the top 8 processes by I/O rate.
+  - Memory commit, available RAM, pages/sec, kernel pools, and the top processes by handle and thread count.
+  - CPU performance as a percentage of nominal clock, effective MHz, power source (AC/battery), active power plan, and ACPI thermal zone when reported.
+  - Startup items from Run/RunOnce keys and Startup folders, with Task Manager disabled entries marked `[disabled]` and left out of the enabled count.
+  - Enabled non-Microsoft scheduled tasks (author and user are never printed).
+  - Installed software from the Uninstall registry keys (never `Win32_Product`): total count, 15 most recent installs, and matches for PUPs/adware, OEM bloat, antivirus, and remote-access/RMM tools.
+  - Boot performance from the Diagnostics-Performance log: last 5 boot times and the top boot slowdowns (events 101-103).
+  - Top-level item count of the user TEMP folder (bounded, no recursive sizing).
+- New auto-flags for busy disks, high disk queue or latency (HDD vs SSD thresholds), high commit charge, low available memory, heavy paging, large non-paged pool, handle leaks, CPU stuck at a low clock on AC, Power saver plan, high thermal readings, slow boots, PUPs, OEM bloat, multiple remote-access tools, many enabled startup items or scheduled tasks, one app dominating RAM or CPU, and large Memory Compression.
+- `-Redact` also masks user SIDs (`S-1-5-21-...`) in addition to the existing username, path, email, IP, MAC and serial masking.
+- Linux: the SYSTEM section adds load averages, available memory and swap, CPU frequency vs max, and the scaling governor, plus a grouped top-10 process list on installed systems (skipped in Live USB sessions).
+- Still strictly read-only, zero external dependencies, and compatible with Windows PowerShell 5.1.
 
 ## What's new in v1.2.1
 
