@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Cleryc Triage v1.2.1 by Cleryc Labs - Portable USB Triage Collector
+title Cleryc Triage v1.3.0 by Cleryc Labs - Portable USB Triage Collector
 cd /d "%~dp0"
 
 set "SCRIPT_DIR=%~dp0"
@@ -34,7 +34,7 @@ if defined PSARGS echo."%PSARGS%" | find /i "redact" >nul 2>&1 && set "HASREDACT
 
 echo.
 echo   ==============================================================
-echo    Cleryc Triage v1.2.1 by Cleryc Labs  ^|  Portable USB Triage Collector
+echo    Cleryc Triage v1.3.0 by Cleryc Labs  ^|  Portable USB Triage Collector
 echo   ==============================================================
 echo    This window is NOT running as Administrator.
 echo.

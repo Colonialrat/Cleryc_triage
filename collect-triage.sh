@@ -6,7 +6,7 @@
 #  Usage: sudo ./collect-triage.sh [--redact] [--mount-ntfs | --no-mount-ntfs]
 # =============================================================================
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 START_TS=$(date +%s)
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
@@ -125,6 +125,42 @@ echo
 if have lscpu; then lscpu 2>/dev/null | grep -Ev '^(Flags|Vulnerability|NUMA node[0-9]+ CPU)'; else grep -m1 'model name' /proc/cpuinfo; fi
 echo
 if have free; then free -h; else grep -E '^(MemTotal|MemAvailable|SwapTotal)' /proc/meminfo; fi
+
+
+# v1.3.0: light performance snapshot (read-only)
+echo
+echo "--- Performance snapshot ---"
+if [ -r /proc/loadavg ]; then
+    echo "Load average (1/5/15 min): $(awk '{print $1", "$2", "$3}' /proc/loadavg)   ($(nproc 2>/dev/null || echo '?') logical CPUs)"
+fi
+if [ -r /proc/meminfo ]; then
+    awk '/^MemTotal:/ {mt=$2} /^MemAvailable:/ {ma=$2} /^SwapTotal:/ {st=$2} /^SwapFree:/ {sf=$2}
+         END {
+           if (mt > 0) printf "Memory available         : %.0f MB of %.0f MB (%.0f%%)\n", ma/1024, mt/1024, 100*ma/mt
+           if (st > 0) printf "Swap                     : %.0f MB free of %.0f MB\n", sf/1024, st/1024
+           else print "Swap                     : none configured"
+         }' /proc/meminfo
+fi
+cf=/sys/devices/system/cpu/cpu0/cpufreq
+if [ -r "$cf/scaling_cur_freq" ] || [ -r "$cf/cpuinfo_max_freq" ]; then
+    cur="n/a"; mx="n/a"; gov="n/a"
+    [ -r "$cf/scaling_cur_freq" ] && cur="$(awk '{printf "%.0f", $1/1000}' "$cf/scaling_cur_freq")"
+    [ -r "$cf/cpuinfo_max_freq" ] && mx="$(awk '{printf "%.0f", $1/1000}' "$cf/cpuinfo_max_freq")"
+    [ -r "$cf/scaling_governor" ] && gov="$(cat "$cf/scaling_governor" 2>/dev/null)"
+    echo "CPU frequency (cpu0)     : ${cur} MHz current / ${mx} MHz max   governor: ${gov}"
+else
+    echo "CPU frequency (cpu0)     : not reported (no cpufreq data, common in VMs)"
+fi
+if [ "$LIVE_ENV" = "installed system" ] && have ps; then
+    echo
+    echo "Top 10 apps by memory (grouped by process name):"
+    printf "   %-32s %6s %10s %9s\n" "App" "Procs" "RSS MB" "CPU %"
+    ps -eo comm=,rss=,pcpu= --sort=-rss 2>/dev/null | awk '
+      { n=$1; rss=$2; cpu=$3; c[n]++; r[n]+=rss; p[n]+=cpu }
+      END { for (n in c) printf "%s\t%d\t%.0f\t%.1f\n", n, c[n], r[n]/1024, p[n] }' | sort -t "$(printf '\t')" -k3,3nr | head -n 10 | awk -F '\t' '{ printf "   %-32s %6d %10d %9.1f\n", $1, $2, $3, $4 }'
+else
+    echo "Process list skipped in a Live session (it would describe the live USB, not the installed system)."
+fi
 
 if [ "$IS_ROOT" -eq 1 ] && have dmidecode; then
     echo
