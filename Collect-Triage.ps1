@@ -45,7 +45,16 @@ function Clean-Serial {
     if ($null -eq $Value) { return '' }
     $s = ([string]$Value) -replace '[\x00-\x1F\x7F-\x9F]', ''
     $s = $s -replace '\s{2,}', ' '
-    return $s.Trim()
+    # Some drives report a trailing '.' or similar padding after the serial.
+    return $s.Trim().TrimEnd('.', ' ').Trim()
+}
+
+# Formats a memory speed; 0 / blank means "not reported" rather than 0 MT/s.
+function Fmt-Speed {
+    param($V)
+    if ($null -eq $V -or ([string]$V).Trim() -eq '') { return 'n/a' }
+    try { if ([int]$V -le 0) { return 'n/a' } } catch { }
+    return ([string]$V).Trim()
 }
 
 function Fmt-mV {
@@ -226,14 +235,18 @@ foreach ($d in $dimms) {
     if ($memTypeMap.ContainsKey($mt)) { $mtName = $memTypeMap[$mt] }
     $loc = Val $d.DeviceLocator
     $bank = Val $d.BankLabel
-    $rated = Val $d.Speed
-    $conf = Val $d.ConfiguredClockSpeed
-    $sysLines.Add(("  DIMM #{0}  Locator={1}  Bank={2}  {3}  {4}  rated {5} MT/s  configured {6} MT/s  voltage {7}  {8} {9}  SN {10}" -f ($dimmIdx), $loc, $bank, (Fmt-GB $d.Capacity), $mtName, $rated, $conf, (Fmt-mV $d.ConfiguredVoltage), (Val $d.Manufacturer), (Val $d.PartNumber), (Val (Clean-Serial $d.SerialNumber))))
+    $rated = Fmt-Speed $d.Speed
+    $conf = Fmt-Speed $d.ConfiguredClockSpeed
+    $spdStatus = 'speed status unknown'
     try {
-        if ($d.Speed -and $d.ConfiguredClockSpeed -and ([int]$d.ConfiguredClockSpeed -gt [int]$d.Speed)) {
-            $script:RamAboveRated = $true
+        if ($rated -ne 'n/a' -and $conf -ne 'n/a') {
+            $rN = [int]$rated; $cN = [int]$conf
+            if ($cN -eq $rN) { $spdStatus = 'at rated' }
+            elseif ($cN -lt $rN) { $spdStatus = 'below rated (JEDEC)' }
+            else { $spdStatus = 'above rated'; $script:RamAboveRated = $true }
         }
     } catch { }
+    $sysLines.Add(("  DIMM #{0}  Locator={1}  Bank={2}  {3}  {4}  rated {5} MT/s  configured {6} MT/s  [{7}]  voltage {8}  {9} {10}  SN {11}" -f ($dimmIdx), $loc, $bank, (Fmt-GB $d.Capacity), $mtName, $rated, $conf, $spdStatus, (Fmt-mV $d.ConfiguredVoltage), (Val $d.Manufacturer), (Val $d.PartNumber), (Val (Clean-Serial $d.SerialNumber))))
     $dimmIdx++
 }
 
@@ -319,6 +332,13 @@ $rcAny = $false
 if ($rcRes.Ok) {
     foreach ($r in @($rcRes.Output)) {
         if (-not $r -or -not $r.HasData) { continue }
+        $rcVals = @($r.Temp, $r.TempMax, $r.Wear, $r.ReadErrTotal, $r.ReadErrUncorr, $r.WriteErrTotal, $r.WriteErrUncorr, $r.PowerOnHours)
+        $rcHasAny = $false
+        foreach ($rv in $rcVals) { if ($null -ne $rv -and ([string]$rv).Trim() -ne '') { $rcHasAny = $true; break } }
+        if (-not $rcHasAny) {
+            $diskLines.Add(('  #{0} {1}: no reliability counters reported (common for USB flash drives and some controllers)' -f $r.Id, (Val $r.Name)))
+            continue
+        }
         $rcAny = $true
         $diskLines.Add(('  #{0} {1}: Temp={2}C (max {3})  Wear={4}%  ReadErr={5} (uncorr {6})  WriteErr={7} (uncorr {8})  PowerOnHours={9}' -f $r.Id, (Val $r.Name), (Val $r.Temp), (Val $r.TempMax), (Val $r.Wear), (Val $r.ReadErrTotal), (Val $r.ReadErrUncorr), (Val $r.WriteErrTotal), (Val $r.WriteErrUncorr), (Val $r.PowerOnHours)))
         try {
@@ -357,7 +377,11 @@ if ($fpRes.Ok -and $fpRes.Output.Count -gt 0) {
     if (-not $isAdmin) { $why = 'requires Administrator' }
     elseif (-not $fpRes.Ok) { $why = $fpRes.Error }
     elseif ($fpRes.Error) { $why = $fpRes.Error }
-    $diskLines.Add(('  Unavailable ({0}). NVMe/USB/RAID drives often do not expose this class.' -f (Short $why 160)))
+    if ($why -match 'not supported|Not supported|Invalid class|0x80041010|not found') {
+        $diskLines.Add('  Not supported on this system (NVMe, USB and RAID/VMD drives usually do not expose the legacy SMART predict class). Use the reliability counters above or the vendor tool.')
+    } else {
+        $diskLines.Add(('  Unavailable ({0}). NVMe/USB/RAID drives often do not expose this class.' -f (Short $why 160)))
+    }
 }
 
 # ----------------------------------------------------- BSOD / crash data ----
@@ -391,7 +415,7 @@ $crashDefs = @(
     @{ Name = 'BugCheck (System 1001, WER-SystemErrorReporting)'; Extra = "Id=1001; ProviderName='Microsoft-Windows-WER-SystemErrorReporting'; StartTime=(Get-Date).AddDays(-30)" },
     @{ Name = 'Kernel-Power 41 (unexpected power loss / hard hang)'; Extra = "Id=41; ProviderName='Microsoft-Windows-Kernel-Power'; StartTime=(Get-Date).AddDays(-30)" },
     @{ Name = 'Unexpected Shutdown (6008)'; Extra = "Id=6008; StartTime=(Get-Date).AddDays(-30)" },
-    @{ Name = 'WHEA-Logger hardware errors (17/18/19/20)'; Extra = "Id=17,18,19,20; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=(Get-Date).AddDays(-30)" }
+    @{ Name = 'WHEA-Logger hardware errors (1/17/18/19/20/46/47)'; Extra = "Id=1,17,18,19,20,46,47; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=(Get-Date).AddDays(-30)" }
 )
 $crashCounts = @()
 $bugcheckEvs = @()
@@ -405,6 +429,7 @@ foreach ($cd in $crashDefs) {
     if (-not $r.Ok) { $bsodLines.Add(("   (query failed: {0})" -f (Short $r.Error 160))) }
     elseif ($evs.Count -eq 0 -and $r.Error -match 'denied') { $bsodLines.Add(("   (note: {0})" -f (Short $r.Error 160))) }
     $isKp41 = ($cd.Extra -match "ProviderName='Microsoft-Windows-Kernel-Power'")
+    $isWhea = ($cd.Extra -match "ProviderName='Microsoft-Windows-WHEA-Logger'")
     $showN = 8
     if ($isKp41) { $showN = 30 }
     foreach ($e in ($evs | Select-Object -First $showN)) {
@@ -432,6 +457,25 @@ foreach ($cd in $crashDefs) {
             $sleepTxt = 'n/a'
             if ($ed.ContainsKey('SleepInProgress')) { $sleepTxt = [string]$ed['SleepInProgress'] }
             $bsodLines.Add(('        BugcheckCode={0}  PowerButtonTimestamp={1}  SleepInProgress={2}' -f $bcTxt, $pbTxt, $sleepTxt))
+        }
+        if ($isWhea) {
+            $wd = Get-EventData $e.Xml
+            if ($wd.Count -gt 0) {
+                $parts = New-Object System.Collections.Generic.List[string]
+                foreach ($k in @('ErrorSource', 'ErrorType', 'Severity', 'ApicId', 'MciStat', 'McaBank', 'MciAddress', 'PhysicalAddress', 'PrimaryFlag', 'Length')) {
+                    if ($wd.ContainsKey($k) -and ([string]$wd[$k]).Trim() -ne '') { $parts.Add(('{0}={1}' -f $k, (Short $wd[$k] 40))) }
+                }
+                if ($parts.Count -eq 0) {
+                    foreach ($k in @($wd.Keys | Sort-Object | Select-Object -First 6)) { $parts.Add(('{0}={1}' -f $k, (Short $wd[$k] 40))) }
+                }
+                $srcTxt = ''
+                if ($wd.ContainsKey('ErrorSource')) {
+                    $esMap = @{ '0' = 'Machine Check Exception'; '1' = 'Corrected Machine Check'; '2' = 'NMI'; '3' = 'PCI Express'; '4' = 'Generic'; '5' = 'INIT'; '6' = 'BOOT'; '7' = 'SCI Generic'; '8' = 'IPMI'; '9' = 'SEA'; '10' = 'SEI'; '11' = 'GSIV'; '12' = 'Platform Memory'; '13' = 'Device Driver' }
+                    $esKey = ([string]$wd['ErrorSource']).Trim()
+                    if ($esMap.ContainsKey($esKey)) { $srcTxt = '  (' + $esMap[$esKey] + ')' }
+                }
+                $bsodLines.Add(('        WHEA details: {0}{1}' -f ($parts -join '  '), $srcTxt))
+            }
         }
     }
     if ($evs.Count -gt $showN) { $bsodLines.Add(("   ... {0} more not shown" -f ($evs.Count - $showN))) }
@@ -462,10 +506,33 @@ if (-not $env:SystemDrive -and -not $env:SystemRoot) { $winDir = 'C:\Windows' }
 $miniDir = Join-Path $winDir 'Minidump'
 $bsodLines.Add("Minidump folder ($miniDir):")
 $minis = @()
-if (Test-Path -LiteralPath $miniDir) {
-    $listErr = $null
+$listErr = $null
+$miniDenied = $false
+$miniExists = $false
+# Standard users often cannot even see C:\Windows\Minidump, and Test-Path then returns
+# $false as if the folder did not exist. Probe with .NET so access denied is reported as such.
+try {
+    $miniExists = [System.IO.Directory]::Exists($miniDir)
+    if (-not $miniExists) {
+        try { $null = [System.IO.Directory]::GetFileSystemEntries((Split-Path -Parent $miniDir)) } catch { }
+        try {
+            $null = (New-Object System.IO.DirectoryInfo($miniDir)).GetFileSystemInfos()
+            $miniExists = $true
+        } catch [System.UnauthorizedAccessException] { $miniDenied = $true
+        } catch [System.Management.Automation.MethodInvocationException] {
+            if ($_.Exception.InnerException -is [System.UnauthorizedAccessException]) { $miniDenied = $true }
+        } catch { }
+    }
+} catch { }
+if ($miniDenied) {
+    $listErr = 'access denied'
+    $bsodLines.Add(("   Access denied - the Minidump folder cannot be read{0}." -f $(if (-not $isAdmin) { ' as Standard User; re-run as Administrator to list minidumps' } else { '' })))
+} elseif ($miniExists) {
     try { $minis = @(Get-ChildItem -LiteralPath $miniDir -Filter '*.dmp' -File -ErrorAction Stop | Sort-Object LastWriteTime -Descending) }
-    catch { $listErr = $_.Exception.Message }
+    catch {
+        $listErr = $_.Exception.Message
+        if ($listErr -match '(?i)denied') { $miniDenied = $true }
+    }
     if ($listErr) {
         $bsodLines.Add(("   Unable to list minidumps: {0}{1}" -f (Short $listErr 160), $(if (-not $isAdmin) { ' (try running as Administrator)' } else { '' })))
     } elseif ($minis.Count -gt 0) {
@@ -481,10 +548,27 @@ if (Test-Path -LiteralPath $miniDir) {
 } else {
     $bsodLines.Add('   (folder does not exist - no minidumps recorded)')
 }
+
+$memDmp = Join-Path $winDir 'MEMORY.DMP'
+$memDmpPresent = $false
+$memDmpKnown = $true
+try { $memDmpPresent = [System.IO.File]::Exists($memDmp) } catch { $memDmpKnown = $false }
+if (-not $memDmpPresent -and -not $isAdmin) {
+    # Standard users may not be able to stat C:\Windows\MEMORY.DMP; don't claim "not present".
+    try {
+        $null = (New-Object System.IO.FileInfo($memDmp)).Length
+        $memDmpPresent = $true
+    } catch [System.UnauthorizedAccessException] { $memDmpKnown = $false
+    } catch [System.Management.Automation.MethodInvocationException] {
+        if ($_.Exception.InnerException -is [System.UnauthorizedAccessException]) { $memDmpKnown = $false }
+    } catch { }
+}
+
 # Cross-check dump filenames named in BugCheck 1001 messages against files on disk.
-$bsodLines.Add('BugCheck dump cross-check (Event 1001 "dump was saved in" vs files in Minidump):')
+$bsodLines.Add('BugCheck dump cross-check (Event 1001 "dump was saved in" vs files in Minidump / MEMORY.DMP):')
 if ($listErr) {
-    $bsodLines.Add('   Skipped: minidump folder could not be listed.')
+    if ($miniDenied) { $bsodLines.Add('   Skipped: minidump folder access denied (re-run as Administrator to cross-check dumps).') }
+    else { $bsodLines.Add('   Skipped: minidump folder could not be listed.') }
 } else {
     $onDisk = @{}
     foreach ($m in $minis) { $onDisk[$m.Name.ToLowerInvariant()] = $m }
@@ -507,7 +591,16 @@ if ($listErr) {
             $key = $nm.ToLowerInvariant()
             if ($referenced.ContainsKey($key)) { continue }
             $referenced[$key] = $true
-            if ($onDisk.ContainsKey($key)) {
+            if ($key -eq 'memory.dmp') {
+                if ($memDmpPresent) {
+                    $refLines.Add(('   {0}  BugCheck {1}: {2} - present (full/kernel dump at {3})' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm, $memDmp))
+                } elseif (-not $memDmpKnown) {
+                    $refLines.Add(('   {0}  BugCheck {1}: {2} - could not verify {3} (access denied)' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm, $memDmp))
+                } else {
+                    $missing++
+                    $refLines.Add(('   {0}  BugCheck {1}: {2} - MISSING ({3} not present; overwritten by a later dump or deleted)' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm, $memDmp))
+                }
+            } elseif ($onDisk.ContainsKey($key)) {
                 $refLines.Add(('   {0}  BugCheck {1}: {2} - present on disk' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm))
             } else {
                 $missing++
@@ -516,12 +609,18 @@ if ($listErr) {
         }
     }
     $unref = 0
+    $oldUnref = 0
     foreach ($m in $minis) {
         if (-not $referenced.ContainsKey($m.Name.ToLowerInvariant())) {
-            $unref++
-            $refLines.Add(('   {0}  {1} - on disk but no matching BugCheck 1001 event in the last 30 days' -f $m.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $m.Name))
+            if ($m.LastWriteTime -ge $since30) {
+                $unref++
+                $refLines.Add(('   {0}  {1} - on disk but no matching BugCheck 1001 event in the last 30 days' -f $m.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $m.Name))
+            } else {
+                $oldUnref++
+            }
         }
     }
+    if ($oldUnref -gt 0) { $refLines.Add(('   ({0} older minidump file(s), more than 30 days old, have no matching recent BugCheck event - outside the 30-day window, not flagged)' -f $oldUnref)) }
     if ($refLines.Count -eq 0) { $bsodLines.Add('   No BugCheck dump references and no minidump files to compare.') }
     else { foreach ($l in $refLines) { $bsodLines.Add($l) } }
     if ($missing -gt 0) { Add-Flag 'WARN' ("{0} dump file(s) named by BugCheck events are missing from the Minidump folder" -f $missing) }
@@ -529,12 +628,13 @@ if ($listErr) {
 }
 $bsodLines.Add('')
 
-$memDmp = Join-Path $winDir 'MEMORY.DMP'
-if (Test-Path -LiteralPath $memDmp) {
+if ($memDmpPresent) {
     try {
         $md = Get-Item -LiteralPath $memDmp -ErrorAction Stop
         $bsodLines.Add(('MEMORY.DMP: present  {0}  {1}' -f $md.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), (Fmt-GB $md.Length)))
     } catch { $bsodLines.Add('MEMORY.DMP: present (details not readable)') }
+} elseif (-not $memDmpKnown) {
+    $bsodLines.Add('MEMORY.DMP: unknown (access denied - re-run as Administrator)')
 } else {
     $bsodLines.Add('MEMORY.DMP: not present')
 }
@@ -660,7 +760,10 @@ $drvLines.Add('')
 Write-Host '   - Device Manager (PnP) errors'
 $pnpLines = New-Object System.Collections.Generic.List[string]
 $pnpMap = @{
-    1 = 'Not configured correctly'; 3 = 'Driver corrupted or low memory'; 10 = 'Device cannot start';
+    1 = 'Not configured correctly'; 2 = 'Windows cannot load the driver'; 3 = 'Driver corrupted or low memory';
+    4 = 'Device not working properly (driver or registry problem)'; 5 = 'Driver needs a resource Windows cannot manage';
+    6 = 'Boot configuration conflict with another device'; 7 = 'Cannot filter'; 8 = 'Driver loader missing';
+    9 = 'Firmware reported resources incorrectly'; 10 = 'Device cannot start';
     12 = 'Not enough free resources'; 14 = 'Restart required'; 16 = 'Cannot identify all resources';
     18 = 'Reinstall drivers'; 19 = 'Registry configuration incomplete/damaged'; 21 = 'Windows removing device';
     22 = 'Device is disabled'; 24 = 'Device not present / not working / missing drivers'; 28 = 'Drivers not installed';
@@ -671,7 +774,7 @@ $pnpMap = @{
     42 = 'Duplicate device already running'; 43 = 'Windows stopped device (reported problems)'; 44 = 'Application/service shut down device';
     45 = 'Not connected (previously attached)'; 46 = 'Cannot gain access (OS shutting down)'; 47 = 'Prepared for safe removal';
     48 = 'Driver blocked (known problem)'; 49 = 'Registry hive too large'; 50 = 'Cannot apply properties';
-    51 = 'Waiting on another device'; 52 = 'Driver signature cannot be verified'; 53 = 'Reserved for debugger'; 54 = 'Device reset'
+    51 = 'Waiting on another device'; 52 = 'Driver signature cannot be verified'; 53 = 'Reserved for debugger'; 54 = 'Device reset'; 55 = 'Device is in a fault state'; 56 = 'Windows is still setting up class configuration (driver/class setup incomplete)'
 }
 $pnpRes = Invoke-Safe -TimeoutSec 20 -Label 'PnP device query' -Script {
     Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object { $_.ConfigManagerErrorCode -ne 0 -and $null -ne $_.ConfigManagerErrorCode } |
@@ -859,6 +962,416 @@ $netLines.Add(('   DNS lookup microsoft.com    : {0}' -f $dnsRes))
 if ($inet -notlike 'OK*' -and $dnsRes -notlike 'OK*') { Add-Flag 'WARN' 'No internet reachability: ping to 1.1.1.1 and DNS lookup both failed' }
 elseif ($dnsRes -notlike 'OK*') { Add-Flag 'WARN' 'DNS lookup for microsoft.com failed (possible DNS problem)' }
 
+# ------------------------------------------------------ bench expansion -----
+# v1.2.0 additions: all strictly read-only, built-in Windows tools only, each
+# external command / CIM query runs through Invoke-Safe with a hard timeout.
+$benchLines = New-Object System.Collections.Generic.List[string]
+
+function Invoke-CmdSafe {
+    param([string]$Exe, [string]$Arguments = '', [int]$TimeoutSec = 10, [string]$Label = 'command')
+    $full = Join-Path $env:SystemRoot ('System32\' + $Exe)
+    if (-not (Test-Path -LiteralPath $full)) { $full = $Exe }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $full
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = $null
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            try { $p.Kill() } catch { }
+            Add-Note "$Label timed out after $TimeoutSec s (skipped)."
+            return [pscustomobject]@{ Ok = $false; Text = ''; Error = "timeout after $TimeoutSec s" }
+        }
+        $txt = $outTask.Result
+        $err = $errTask.Result
+        return [pscustomobject]@{ Ok = $true; Text = [string]$txt; Error = [string]$err }
+    } catch {
+        return [pscustomobject]@{ Ok = $false; Text = ''; Error = $_.Exception.Message }
+    } finally {
+        if ($p) { try { $p.Dispose() } catch { } }
+    }
+}
+
+# Reads the last $MaxBytes of a (possibly huge) text file without loading it all.
+# Handles UTF-8/ANSI and UTF-16 LE log files.
+function Read-TailText {
+    param([string]$Path, [int]$MaxBytes = 524288)
+    $fs = $null
+    try {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+        $len = $fs.Length
+        $start = [int64]0
+        if ($len -gt $MaxBytes) { $start = $len - $MaxBytes }
+        [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+        $buf = New-Object byte[] ([int]($len - $start))
+        $read = 0
+        while ($read -lt $buf.Length) {
+            $n = $fs.Read($buf, $read, $buf.Length - $read)
+            if ($n -le 0) { break }
+            $read += $n
+        }
+        $enc = [System.Text.Encoding]::UTF8
+        if ($buf.Length -ge 2 -and $buf[0] -eq 0xFF -and $buf[1] -eq 0xFE) { $enc = [System.Text.Encoding]::Unicode }
+        elseif ($buf.Length -ge 4 -and $buf[1] -eq 0 -and $buf[3] -eq 0) { $enc = [System.Text.Encoding]::Unicode }
+        return $enc.GetString($buf, 0, $read)
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
+# --- 1. BitLocker (status only - recovery keys / protectors are NEVER queried) --
+Write-Host '   - BitLocker / device identity / GPU TDR / network extras'
+$benchLines.Add('BitLocker status (status only - recovery keys and protectors are never read):')
+$blRes = Invoke-Safe -TimeoutSec 15 -Label 'BitLocker status' -Script {
+    Get-CimInstance -Namespace 'root\cimv2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -ErrorAction Stop |
+        Select-Object DriveLetter, ProtectionStatus, ConversionStatus, EncryptionMethod, VolumeType
+}
+$blShown = $false
+if ($blRes.Ok -and @($blRes.Output | Where-Object { $_ }).Count -gt 0) {
+    $convMap = @{ 0 = 'Fully decrypted'; 1 = 'Fully encrypted'; 2 = 'Encryption in progress'; 3 = 'Decryption in progress'; 4 = 'Encryption paused'; 5 = 'Decryption paused' }
+    $protMap = @{ 0 = 'Off'; 1 = 'On'; 2 = 'Unknown' }
+    foreach ($v in @($blRes.Output | Where-Object { $_ })) {
+        $blShown = $true
+        $ps = [int]$v.ProtectionStatus; $cs = [int]$v.ConversionStatus
+        $psT = 'Unknown'; if ($protMap.ContainsKey($ps)) { $psT = $protMap[$ps] }
+        $csT = [string]$cs; if ($convMap.ContainsKey($cs)) { $csT = $convMap[$cs] }
+        $vt = 'data'
+        if ([int]$v.VolumeType -eq 0) { $vt = 'OS' } elseif ([int]$v.VolumeType -eq 2) { $vt = 'OS' }
+        $benchLines.Add(('   {0,-4} ({1})  Protection={2}  Conversion={3}' -f (Val $v.DriveLetter '?:'), $vt, $psT, $csT))
+        if ($cs -eq 1 -or $cs -eq 2 -or $cs -eq 4) {
+            if ($ps -eq 1) { Add-Flag 'INFO' ("BitLocker is ON (protected) on {0} - have the recovery key ready before BIOS/firmware/hardware changes" -f (Val $v.DriveLetter 'a volume')) }
+            else { Add-Flag 'WARN' ("BitLocker on {0}: volume encrypted but protection is {1} (suspended or off)" -f (Val $v.DriveLetter 'a volume'), $psT.ToLowerInvariant()) }
+        }
+    }
+}
+if (-not $blShown) {
+    $mb = Invoke-CmdSafe -Exe 'manage-bde.exe' -Arguments '-status' -TimeoutSec 12 -Label 'manage-bde -status'
+    if ($mb.Ok -and $mb.Text -match '(?im)^\s*(Volume|Conversion Status)') {
+        $cur = ''
+        foreach ($line in ($mb.Text -split '\r?\n')) {
+            if ($line -match '^\s*Volume\s+(.+)$') { $cur = $Matches[1].Trim(); $benchLines.Add(('   Volume {0}' -f $cur)); continue }
+            if ($line -match '^\s*(Conversion Status|Protection Status|Percentage Encrypted|Encryption Method|Lock Status):\s*(.+)$') {
+                $benchLines.Add(('      {0}: {1}' -f $Matches[1], $Matches[2].Trim()))
+                if ($Matches[1] -eq 'Protection Status' -and $Matches[2] -match 'Protection Off' -and $cur) { }
+            }
+        }
+        $blShown = $true
+    } else {
+        $why = $blRes.Error
+        if (-not $why) { $why = $mb.Error }
+        if (-not $why) { $why = 'no BitLocker volumes reported (Home edition or BitLocker not available)' }
+        $benchLines.Add(('   Unavailable ({0})' -f (Short $why 160)))
+    }
+}
+
+# --- 2. Domain / Entra ID join ------------------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Domain / Microsoft Entra ID (Azure AD) join status:')
+if ($cs) {
+    $dj = 'Workgroup'
+    if ($cs.PartOfDomain) { $dj = 'Domain' }
+    $benchLines.Add(('   Win32_ComputerSystem : {0} = {1}   DomainRole={2}' -f $dj, (Val $cs.Domain), (Val $cs.DomainRole)))
+}
+$ds = Invoke-CmdSafe -Exe 'dsregcmd.exe' -Arguments '/status' -TimeoutSec 12 -Label 'dsregcmd /status'
+if ($ds.Ok -and $ds.Text) {
+    $want = @('AzureAdJoined', 'EnterpriseJoined', 'DomainJoined', 'DomainName', 'WorkplaceJoined', 'AzureAdPrt', 'WamDefaultSet', 'WorkplaceTenantName', 'TenantName', 'DeviceAuthStatus', 'IsDeviceJoined')
+    $seenK = @{}
+    foreach ($line in ($ds.Text -split '\r?\n')) {
+        if ($line -match '^\s*([A-Za-z]+)\s*:\s*(.*?)\s*$') {
+            $k = $Matches[1]; $val = $Matches[2]
+            if ($want -contains $k -and -not $seenK.ContainsKey($k)) {
+                $seenK[$k] = $true
+                if ($k -eq 'WorkplaceTenantName' -or $k -eq 'TenantName') { $val = Short $val 60 }
+                $benchLines.Add(('   dsregcmd {0,-18}: {1}' -f $k, (Val $val)))
+            }
+        }
+    }
+    if ($seenK.Count -eq 0) { $benchLines.Add('   dsregcmd /status returned no recognizable join fields.') }
+} else {
+    $benchLines.Add(('   dsregcmd /status unavailable ({0})' -f (Short $ds.Error 120)))
+}
+
+# --- 3. GPU TDR (Display 4101) + LiveKernelReports breakdown ------------------
+$benchLines.Add('')
+$tdr = Get-EventsSafe -LogName 'System' -Extra "Id=4101; ProviderName='Display'; StartTime=(Get-Date).AddDays(-30)" -Max 100 -Label 'Display 4101 TDR'
+$tdrEvs = @()
+if ($tdr.Ok) { $tdrEvs = @($tdr.Output | Where-Object { $_ }) }
+$benchLines.Add(('GPU Timeout Detection & Recovery (Display event 4101, last 30 days): {0} event(s)' -f $tdrEvs.Count))
+foreach ($e in ($tdrEvs | Select-Object -First 5)) {
+    $benchLines.Add(('   {0}  {1}' -f (Fmt-Date $e.TimeCreated), (Short $e.Message 200)))
+}
+if ($tdrEvs.Count -ge 3) { Add-Flag 'WARN' ("{0} display driver timeout/recovery (TDR 4101) events in the last 30 days - GPU driver, GPU hardware, or overheating" -f $tdrEvs.Count) }
+elseif ($tdrEvs.Count -gt 0) { Add-Flag 'INFO' ("{0} display driver timeout/recovery (TDR 4101) event(s) in the last 30 days" -f $tdrEvs.Count) }
+
+$benchLines.Add('LiveKernelReports by subfolder:')
+if (Test-Path -LiteralPath $liveKrnl) {
+    try {
+        $lkAll = @(Get-ChildItem -LiteralPath $liveKrnl -Recurse -Filter '*.dmp' -File -ErrorAction Stop)
+        if ($lkAll.Count -eq 0) { $benchLines.Add('   (no live kernel dumps)') }
+        else {
+            $groups = @($lkAll | Group-Object { $rel = $_.DirectoryName.Substring($liveKrnl.Length).Trim('\'); if ($rel) { $rel } else { '(root)' } } | Sort-Object Count -Descending)
+            foreach ($g in ($groups | Select-Object -First 15)) {
+                $newest = $g.Group | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                $benchLines.Add(('   {0,-28} {1,4} dump(s)   newest {2}' -f $g.Name, $g.Count, $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))
+            }
+        }
+    } catch { $benchLines.Add(('   Unable to list ({0})' -f (Short $_.Exception.Message 120))) }
+} else {
+    $benchLines.Add('   (LiveKernelReports folder not present)')
+}
+
+# --- 4. Proxy, Wi-Fi, down/disabled NICs --------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Proxy settings:')
+$ieProxyEnable = Get-RegValueSafe 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 'ProxyEnable'
+$ieProxyServer = Get-RegValueSafe 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 'ProxyServer'
+$iePac = Get-RegValueSafe 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 'AutoConfigURL'
+$ieAutoDetect = Get-RegValueSafe 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' 'AutoDetect'
+$peTxt = 'off'; if ([int]$ieProxyEnable -eq 1) { $peTxt = 'ON' }
+$adTxt = 'off'; if ([int]$ieAutoDetect -eq 1) { $adTxt = 'on' }
+$benchLines.Add(('   User (WinINET) proxy : {0}  server={1}  PAC={2}  auto-detect={3}' -f $peTxt, (Val $ieProxyServer 'none'), (Val $iePac 'none'), $adTxt))
+$wh = Invoke-CmdSafe -Exe 'netsh.exe' -Arguments 'winhttp show proxy' -TimeoutSec 8 -Label 'netsh winhttp show proxy'
+if ($wh.Ok -and $wh.Text) {
+    $whLines = @($wh.Text -split '\r?\n' | Where-Object { $_.Trim() -ne '' -and $_ -notmatch 'Current WinHTTP proxy settings' } | ForEach-Object { $_.Trim() })
+    $benchLines.Add(('   System (WinHTTP)     : {0}' -f (($whLines | Select-Object -First 3) -join ' | ')))
+}
+if ([int]$ieProxyEnable -eq 1 -or $iePac) { Add-Flag 'INFO' 'A user proxy or PAC script is configured - check it if websites/updates fail' }
+
+$benchLines.Add('Wi-Fi interfaces (netsh wlan show interfaces):')
+$wl = Invoke-CmdSafe -Exe 'netsh.exe' -Arguments 'wlan show interfaces' -TimeoutSec 8 -Label 'netsh wlan show interfaces'
+if ($wl.Ok -and $wl.Text -match '(?im)^\s*Name\s*:') {
+    $wlanKeys = @('Name', 'Description', 'State', 'SSID', 'BSSID', 'Band', 'Channel', 'Radio type', 'Authentication', 'Signal', 'Receive rate (Mbps)', 'Transmit rate (Mbps)')
+    foreach ($line in ($wl.Text -split '\r?\n')) {
+        if ($line -match '^\s*([^:]+?)\s*:\s*(.*?)\s*$') {
+            $k = $Matches[1].Trim(); $val = $Matches[2]
+            if ($wlanKeys -contains $k) {
+                if ($k -eq 'Name') { $benchLines.Add('') ; if ($benchLines[$benchLines.Count - 1] -eq '') { $benchLines.RemoveAt($benchLines.Count - 1) } }
+                if (($k -eq 'SSID' -or $k -eq 'BSSID') -and $Redact -and $val) {
+                    if ($k -eq 'SSID') { $val = '[REDACTED-SSID]' } else { $val = '[REDACTED-MAC]' }
+                }
+                $benchLines.Add(('   {0,-20}: {1}' -f $k, (Val $val)))
+            }
+        }
+    }
+} else {
+    $wtxt = ($wl.Text + ' ' + $wl.Error)
+    if ($wtxt -match '(?i)no wireless interface|not running|wlansvc') { $benchLines.Add('   No wireless interface (or WLAN AutoConfig service not running).') }
+    else { $benchLines.Add(('   Unavailable ({0})' -f (Short $wtxt 120))) }
+}
+
+$benchLines.Add('')
+$benchLines.Add('Network adapters that are Down / Disabled / Disconnected:')
+$naRes = Invoke-Safe -TimeoutSec 12 -Label 'Get-NetAdapter' -Script {
+    Get-NetAdapter -IncludeHidden -ErrorAction Stop | Select-Object Name, InterfaceDescription, Status, AdminStatus, LinkSpeed, HardwareInterface, Virtual
+}
+if ($naRes.Ok) {
+    $downList = @($naRes.Output | Where-Object { $_ -and $_.HardwareInterface -and ([string]$_.Status -ne 'Up') })
+    if ($downList.Count -eq 0) { $benchLines.Add('   (none - all physical adapters are Up)') }
+    foreach ($a in ($downList | Select-Object -First 15)) {
+        $st = [string]$a.Status
+        if ([string]$a.AdminStatus -eq 'Down' -or $st -eq 'Disabled') { $st = 'Disabled' }
+        $benchLines.Add(('   {0,-24} {1,-14} {2}' -f (Short $a.Name 24), $st, (Short $a.InterfaceDescription 60)))
+    }
+} else {
+    $benchLines.Add(('   Unavailable ({0})' -f (Short $naRes.Error 120)))
+}
+
+# --- 5. Partition style, EFI, pagefile ----------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Disks / partition style (Get-Disk):')
+$gdRes = Invoke-Safe -TimeoutSec 12 -Label 'Get-Disk' -Script {
+    Get-Disk -ErrorAction Stop | Select-Object Number, FriendlyName, PartitionStyle, BusType, OperationalStatus, IsBoot, IsSystem, Size
+}
+if ($gdRes.Ok) {
+    foreach ($d in @($gdRes.Output | Where-Object { $_ } | Sort-Object Number)) {
+        $benchLines.Add(('   Disk {0}  {1,-32} {2,-4} {3,-6} Boot={4} System={5} {6}' -f $d.Number, (Short $d.FriendlyName 32), (Val $d.PartitionStyle), (Val $d.BusType), $d.IsBoot, $d.IsSystem, (Fmt-GB $d.Size)))
+    }
+} else { $benchLines.Add(('   Unavailable ({0})' -f (Short $gdRes.Error 120))) }
+
+$benchLines.Add('EFI System Partition:')
+$efiRes = Invoke-Safe -TimeoutSec 12 -Label 'EFI partition' -Script {
+    Get-Partition -ErrorAction Stop | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -or $_.MbrType -eq 0xEF -or $_.Type -match 'System' } | ForEach-Object {
+        $pt = $_
+        $vol = $null
+        try { $vol = $pt | Get-Volume -ErrorAction Stop } catch { }
+        $fs = $null; $sz = $pt.Size; $free = $null
+        if ($vol) { $fs = $vol.FileSystem; if ($vol.Size) { $sz = $vol.Size }; $free = $vol.SizeRemaining }
+        if (-not $fs) {
+            try {
+                $v2 = Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}'" -f $pt.AccessPaths[0].Replace('\', '\\')) -ErrorAction Stop
+                if ($v2) { $fs = $v2.FileSystem; $free = $v2.FreeSpace; if ($v2.Capacity) { $sz = $v2.Capacity } }
+            } catch { }
+        }
+        [pscustomobject]@{ Disk = $pt.DiskNumber; Part = $pt.PartitionNumber; Size = $sz; Free = $free; FS = $fs }
+    }
+}
+if ($efiRes.Ok -and @($efiRes.Output | Where-Object { $_ }).Count -gt 0) {
+    foreach ($e in @($efiRes.Output | Where-Object { $_ })) {
+        $pctFree = $null
+        if ($null -ne $e.Free -and $e.Size -gt 0) { $pctFree = [math]::Round(100 * [double]$e.Free / [double]$e.Size, 1) }
+        $freeMB = 'n/a'
+        if ($null -ne $e.Free) { $freeMB = ('{0:N0} MB' -f ([double]$e.Free / 1MB)) }
+        $benchLines.Add(('   Disk {0} Partition {1}: FS={2}  Size={3:N0} MB  Free={4} ({5}%)' -f $e.Disk, $e.Part, (Val $e.FS), ([double]$e.Size / 1MB), $freeMB, (Val $pctFree)))
+        if ($null -ne $e.Free) {
+            $fm = [double]$e.Free / 1MB
+            if ($fm -lt 20) { Add-Flag 'WARN' ("EFI System Partition on disk {0} has only {1:N0} MB free - Windows updates that service the boot files can fail" -f $e.Disk, $fm) }
+            elseif ($null -ne $pctFree -and $pctFree -lt 15) { Add-Flag 'INFO' ("EFI System Partition on disk {0} is {1}% free" -f $e.Disk, $pctFree) }
+        }
+    }
+} else {
+    $benchLines.Add(('   Not found or unavailable ({0})' -f (Short $(if ($efiRes.Error) { $efiRes.Error } else { 'no EFI/System partition detected - legacy BIOS/MBR?' }) 120)))
+}
+
+$benchLines.Add('Pagefile:')
+$csPf = $null
+try { $csPf = $cs.AutomaticManagedPagefile } catch { }
+$benchLines.Add(('   Automatically managed : {0}' -f (Val $csPf)))
+$pfu = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue)
+foreach ($pf in $pfu) {
+    $benchLines.Add(('   {0}  Allocated={1} MB  CurrentUsage={2} MB  PeakUsage={3} MB' -f (Val $pf.Name), (Val $pf.AllocatedBaseSize), (Val $pf.CurrentUsage), (Val $pf.PeakUsage)))
+    try {
+        if ($pf.AllocatedBaseSize -gt 0 -and (100 * [double]$pf.PeakUsage / [double]$pf.AllocatedBaseSize) -ge 90) {
+            Add-Flag 'INFO' ("Pagefile {0} peak usage is {1} MB of {2} MB allocated" -f $pf.Name, $pf.PeakUsage, $pf.AllocatedBaseSize)
+        }
+    } catch { }
+}
+if ($pfu.Count -eq 0) {
+    $benchLines.Add('   No pagefile in use (Win32_PageFileUsage returned nothing).')
+    Add-Flag 'INFO' 'No pagefile detected - crash dumps cannot be written without a pagefile on the system drive'
+}
+$pfs = @(Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue)
+foreach ($s in $pfs) { $benchLines.Add(('   Setting: {0}  Initial={1} MB  Maximum={2} MB' -f (Val $s.Name), (Val $s.InitialSize), (Val $s.MaximumSize))) }
+
+# --- 6. Intel VMD / RST / RAID controllers ------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Storage controllers / Intel VMD / RST / RAID:')
+$ctlRes = Invoke-Safe -TimeoutSec 15 -Label 'Storage controllers' -Script {
+    Get-CimInstance Win32_PnPEntity -ErrorAction Stop | Where-Object {
+        ($_.PNPClass -in @('SCSIAdapter', 'HDC')) -or ($_.Name -match '(?i)VMD|RST|Rapid Storage|RAID|VROC|MegaRAID|Smart Array')
+    } | Select-Object Name, PNPClass, DeviceID, ConfigManagerErrorCode
+}
+$raidFound = $false
+if ($ctlRes.Ok) {
+    $ctls = @($ctlRes.Output | Where-Object { $_ })
+    if ($ctls.Count -eq 0) { $benchLines.Add('   (no storage controllers reported)') }
+    foreach ($c in ($ctls | Select-Object -First 20)) {
+        $tag = ''
+        if ($c.Name -match '(?i)VMD|Volume Management Device') { $tag = '  <-- Intel VMD'; $raidFound = $true }
+        elseif ($c.Name -match '(?i)RST|Rapid Storage') { $tag = '  <-- Intel RST'; $raidFound = $true }
+        elseif ($c.Name -match '(?i)RAID|VROC|MegaRAID|Smart Array') { $tag = '  <-- RAID'; $raidFound = $true }
+        $benchLines.Add(('   [{0}]  {1}  (code {2}){3}' -f (Val $c.PNPClass), (Val $c.Name), (Val $c.ConfigManagerErrorCode '0'), $tag))
+    }
+    $raidDisks = @()
+    if ($pdRes.Ok) { $raidDisks = @($pdRes.Output | Where-Object { $_ -and ([string]$_.BusType -match 'RAID') }) }
+    if ($raidDisks.Count -gt 0) { $raidFound = $true }
+} 
+if ($raidFound) {
+    $benchLines.Add('   NOTE: Intel VMD / RST / RAID detected - SMART and reliability data may be hidden behind the controller.')
+    Add-Flag 'INFO' 'Intel VMD / RST / RAID storage controller detected - SMART data may be hidden; check the vendor/Intel RST tool if drive health is unclear'
+}
+
+# --- 7. Windows Update & CBS health -------------------------------------------
+$benchLines.Add('')
+$wu = Get-EventsSafe -LogName 'System' -Extra "ProviderName='Microsoft-Windows-WindowsUpdateClient'; Level=2; StartTime=(Get-Date).AddDays(-30)" -Max 200 -Label 'WindowsUpdateClient errors'
+$wuEvs = @()
+if ($wu.Ok) { $wuEvs = @($wu.Output | Where-Object { $_ }) }
+$benchLines.Add(('Windows Update errors (WindowsUpdateClient, last 30 days): {0} event(s)' -f $wuEvs.Count))
+if ($wuEvs.Count -gt 0) {
+    $wg = @($wuEvs | Group-Object Id | Sort-Object Count -Descending)
+    foreach ($g in ($wg | Select-Object -First 6)) {
+        $latest = $g.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
+        $benchLines.Add(('   ID {0,-5} x{1,-4} latest {2}  {3}' -f $g.Name, $g.Count, (Fmt-Date $latest.TimeCreated), (Short $latest.Message 220)))
+    }
+    if ($wuEvs.Count -ge 5) { Add-Flag 'WARN' ("{0} Windows Update failure event(s) in the last 30 days" -f $wuEvs.Count) }
+    else { Add-Flag 'INFO' ("{0} Windows Update failure event(s) in the last 30 days" -f $wuEvs.Count) }
+}
+$cbs = Join-Path $winDir 'Logs\CBS\CBS.log'
+$benchLines.Add('CBS log corruption / repair failures (tail of Logs\CBS\CBS.log):')
+if (Test-Path -LiteralPath $cbs) {
+    try {
+        $fi = Get-Item -LiteralPath $cbs -ErrorAction Stop
+        $txt = Read-TailText -Path $cbs -MaxBytes 524288
+        $hits = @($txt -split '\r?\n' | Where-Object { $_ -match '(?i)corrupt|cannot repair|Failed to repair|repair failed|CBS_E_|STATUS_SXS_COMPONENT_STORE_CORRUPT|0x800f081f|0x800f0831' })
+        $benchLines.Add(('   CBS.log size {0:N1} MB, last written {1}; scanned last 512 KB: {2} matching line(s)' -f ($fi.Length / 1MB), $fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $hits.Count))
+        foreach ($h in ($hits | Select-Object -Last 8)) { $benchLines.Add(('   {0}' -f (Short $h 230))) }
+        $bad = @($hits | Where-Object { $_ -match '(?i)cannot repair|Failed to repair|repair failed|component store.*corrupt|STATUS_SXS_COMPONENT_STORE_CORRUPT' })
+        if ($bad.Count -gt 0) { Add-Flag 'WARN' ("CBS log shows {0} line(s) about corruption that could not be repaired - run DISM /Online /Cleanup-Image /RestoreHealth" -f $bad.Count) }
+    } catch { $benchLines.Add(('   Unable to read CBS.log ({0})' -f (Short $_.Exception.Message 120))) }
+} else {
+    $benchLines.Add('   CBS.log not found or not readable.')
+}
+
+# --- 8. Battery & power plan --------------------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Battery / power plan:')
+$bat = @(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+if ($bat.Count -eq 0) {
+    $benchLines.Add('   Battery             : none detected (desktop or battery not reported)')
+} else {
+    foreach ($b in $bat) {
+        $benchLines.Add(('   Battery             : {0}  Charge={1}%  Status={2}  Chemistry={3}' -f (Val $b.Name), (Val $b.EstimatedChargeRemaining), (Val $b.BatteryStatus), (Val $b.Chemistry)))
+    }
+    $bw = Invoke-Safe -TimeoutSec 10 -Label 'Battery wear (root\wmi)' -Script {
+        $design = @(Get-CimInstance -Namespace 'root\wmi' -ClassName BatteryStaticData -ErrorAction SilentlyContinue)
+        $full = @(Get-CimInstance -Namespace 'root\wmi' -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue)
+        $cyc = @(Get-CimInstance -Namespace 'root\wmi' -ClassName BatteryCycleCount -ErrorAction SilentlyContinue)
+        [pscustomobject]@{
+            Design = $(if ($design.Count -gt 0) { $design[0].DesignedCapacity } else { $null })
+            Full = $(if ($full.Count -gt 0) { $full[0].FullChargedCapacity } else { $null })
+            Cycles = $(if ($cyc.Count -gt 0) { $cyc[0].CycleCount } else { $null })
+        }
+    }
+    if ($bw.Ok -and $bw.Output.Count -gt 0 -and $bw.Output[0]) {
+        $w = $bw.Output[0]
+        $wearTxt = 'n/a'
+        try {
+            if ($w.Design -gt 0 -and $w.Full -gt 0) {
+                $health = [math]::Round(100 * [double]$w.Full / [double]$w.Design, 1)
+                $wearTxt = ('{0}% health ({1}% wear)' -f $health, [math]::Round(100 - $health, 1))
+                if ($health -lt 60) { Add-Flag 'WARN' ("Battery full-charge capacity is {0}% of design capacity (worn battery)" -f $health) }
+            }
+        } catch { }
+        $benchLines.Add(('   Design capacity     : {0} mWh   Full charge capacity: {1} mWh   {2}' -f (Val $w.Design), (Val $w.Full), $wearTxt))
+        $benchLines.Add(('   Cycle count         : {0}' -f (Val $w.Cycles)))
+    }
+}
+$pp = Invoke-CmdSafe -Exe 'powercfg.exe' -Arguments '/getactivescheme' -TimeoutSec 8 -Label 'powercfg /getactivescheme'
+if ($pp.Ok -and $pp.Text.Trim()) {
+    $benchLines.Add(('   Active power plan   : {0}' -f (Short ($pp.Text.Trim() -replace '\s+', ' ') 120)))
+} else {
+    $benchLines.Add(('   Active power plan   : unavailable ({0})' -f (Short $pp.Error 100)))
+}
+
+# --- 9. Multiple enabled AV products ------------------------------------------
+$benchLines.Add('')
+$benchLines.Add('Registered antivirus products (SecurityCenter2):')
+$enabledAv = New-Object System.Collections.Generic.List[string]
+if ($avRes.Ok -and $avRes.Output.Count -gt 0) {
+    foreach ($a in @($avRes.Output | Where-Object { $_ })) {
+        $state = 'unknown'
+        try {
+            $hex = '{0:X6}' -f [int]$a.productState
+            if ($hex.Substring(2, 2) -in @('10', '11')) { $state = 'enabled' } else { $state = 'disabled' }
+        } catch { }
+        $benchLines.Add(('   {0,-40} {1}  (productState 0x{2:X6})' -f (Val $a.displayName), $state, [int]$a.productState))
+        if ($state -eq 'enabled') { $enabledAv.Add([string]$a.displayName) }
+    }
+    if ($enabledAv.Count -eq 0 -and @($avRes.Output | Where-Object { $_ }).Count -gt 0) { Add-Flag 'WARN' 'No registered antivirus product is enabled (SecurityCenter2)' }
+} else {
+    $benchLines.Add('   (none reported or SecurityCenter2 unavailable)')
+}
+if ($enabledAv.Count -ge 2) {
+    Add-Flag 'WARN' ("{0} antivirus products are enabled at the same time ({1}) - possible AV conflict" -f $enabledAv.Count, ($enabledAv -join ', '))
+}
+$benchLines.Add('')
+
+
 # ------------------------------------------------------- build the report ---
 $elapsed = [math]::Round($swTotal.Elapsed.TotalSeconds, 1)
 if ($Flags.Count -eq 0) { Add-Flag 'OK' 'No automatic warnings detected by collector checks' }
@@ -870,7 +1383,7 @@ $header = New-Object System.Text.StringBuilder
 [void]$header.AppendLine(('Privilege Level : {0}' -f $privLabel))
 [void]$header.AppendLine(('PowerShell      : {0} ({1})' -f $psVer, $PSVersionTable.PSEdition))
 [void]$header.AppendLine(('Redacted        : {0}' -f [bool]$Redact))
-[void]$header.AppendLine('Collector       : Cleryc Triage v1.1 by Cleryc Labs (read-only; no customer settings changed)')
+[void]$header.AppendLine('Collector       : Cleryc Triage v1.2.0 by Cleryc Labs (read-only; no customer settings changed)')
 [void]$header.AppendLine('')
 [void]$header.AppendLine(('=' * 78))
 [void]$header.AppendLine('  AUTO-FLAGS SUMMARY')
@@ -901,6 +1414,8 @@ Add-Section 'PROCESSES / RESOURCE USAGE'
 foreach ($l in $procLines) { Add-L $l }
 Add-Section 'NETWORK / IP / DNS / GATEWAY REACHABILITY'
 foreach ($l in $netLines) { Add-L $l }
+Add-Section 'BENCH CHECKS - BITLOCKER / JOIN / GPU / NETWORK / STORAGE LAYOUT / UPDATES / POWER / AV'
+foreach ($l in $benchLines) { Add-L $l }
 Add-L ''
 Add-L ('=' * 78)
 Add-L ("  END OF REPORT - collection took $elapsed s")

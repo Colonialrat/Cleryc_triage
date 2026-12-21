@@ -1,6 +1,6 @@
 # Cleryc Triage
 
-Current version: **v1.1**
+Current version: **v1.2.0**
 
 **Cleryc Triage by Cleryc Labs** is a portable, read-only Windows & Linux diagnostic collector for the tech bench. Put it on a USB drive, plug the drive into a sick PC (Windows, or an unbootable PC booted from a Linux Mint Live USB), and it gathers diagnostics into one compact `triage-report-*.txt` file (about 50-200 KB) in the `reports/` folder.
 
@@ -53,9 +53,37 @@ Options: `--mount-ntfs` / `--no-mount-ntfs` (skip the question about the read-on
 - Drivers: storage driver file versions, Display / Network / Storage driver list (Windows)
 - Security and state: Defender status, pending reboot, update state
 - Network basics: adapters, reachability, DNS
+- Bench checks (Windows): BitLocker status (no recovery keys), domain/Entra join, GPU TDR events, proxy/Wi-Fi/down adapters, partition style/EFI/pagefile, VMD/RST/RAID, Windows Update and CBS health, battery and power plan, antivirus conflicts
 - Linux: dmesg, journal errors, SMART, dmidecode, thermal data, and (optionally) a read-only look at Windows NTFS partitions
 
 Every report starts with **auto-flags** (low disk space, unhealthy disks, recent BSODs, hardware errors, and similar) so the most likely problems are visible first. See `README.txt` for the full quick-start guide.
+
+## What's new in v1.2.0
+
+Audit fixes and bench additions. Everything stays read-only and runs on Windows PowerShell 5.1.
+
+Fixes:
+- Dump cross-check: dumps saved as `MEMORY.DMP` are checked against `C:\Windows\MEMORY.DMP` instead of the Minidump folder, and only minidumps from the last 30 days are flagged as having no matching BugCheck event.
+- WHEA: also collects WHEA-Logger events 1, 46 and 47, and decodes their event data (error source, type, bank, status).
+- Standard User: an access-denied Minidump folder or `MEMORY.DMP` is reported as access denied instead of "does not exist" / "not present".
+- RAM: each module shows `at rated`, `below rated (JEDEC)` or `above rated`; unreported speeds show `n/a` instead of `0 MT/s`.
+- SMART: unsupported legacy SMART predict queries show a short message instead of a long exception.
+- USB flash drives that return empty reliability counters no longer print a row of zeros.
+- Serial numbers lose a trailing `.`.
+- Device Manager codes 2, 4-9, 55 and 56 now have descriptions (56 = class configuration still being set up).
+- `Run-Triage.bat`: detects elevation with WindowsPrincipal (works when the Server service is disabled) and forwards all arguments, including `-OutputDir`, when elevating.
+- Linux: `umount -l` fallback on every unmount path, and more robust SMART raw-value parsing.
+
+New bench checks (Windows):
+- BitLocker protection/conversion status per volume (recovery keys and protectors are never read).
+- Domain / Microsoft Entra ID join status (`dsregcmd /status`).
+- GPU timeout/recovery events (Display 4101) and LiveKernelReports dumps grouped by subfolder.
+- Proxy settings (WinINET and WinHTTP), Wi-Fi interface details, and down/disabled physical adapters.
+- Disk partition style (GPT/MBR), EFI System Partition free space, and pagefile configuration/usage.
+- Intel VMD / RST / RAID controller detection, with a note that SMART may be hidden.
+- Windows Update errors from the last 30 days and corruption/repair lines from the tail of `CBS.log`.
+- Laptop battery charge, wear and cycle count (skipped on desktops), and the active power plan.
+- Flag when two or more antivirus products are enabled at the same time.
 
 ## What's new in v1.1
 

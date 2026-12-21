@@ -6,7 +6,7 @@
 #  Usage: sudo ./collect-triage.sh [--redact] [--mount-ntfs | --no-mount-ntfs]
 # =============================================================================
 
-VERSION="1.1"
+VERSION="1.2.0"
 START_TS=$(date +%s)
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"
@@ -234,10 +234,15 @@ for n in "${DISKS[@]:-}"; do
             if echo "$out" | grep -qiE 'SMART overall-health self-assessment test result: (FAILED|FAILING)|SMART Health Status: (FAILED|BAD)'; then
                 flag CRIT "SMART overall health FAILED on $dev"
             fi
-            realloc="$(echo "$out" | awk '$1==5 {print $10}' | head -n1)"
-            pending="$(echo "$out" | awk '$1==197 {print $10}' | head -n1)"
-            uncorr="$(echo "$out" | awk '$1==198 {print $10}' | head -n1)"
-            crc="$(echo "$out" | awk '$1==199 {print $10}' | head -n1)"
+            # RAW_VALUE is the last column; it can carry suffixes such as "36 (Min/Max 20/45)",
+            # "0/12345" or "-" so take the leading integer of the last field instead of a fixed column.
+            smart_raw() {
+                echo "$out" | awk -v id="$1" '$1==id { v=$NF; if (v ~ /^[0-9]+/) { sub(/[^0-9].*$/, "", v); print v; exit } }'
+            }
+            realloc="$(smart_raw 5)"
+            pending="$(smart_raw 197)"
+            uncorr="$(smart_raw 198)"
+            crc="$(smart_raw 199)"
             [ -n "$realloc" ] && [ "$realloc" -gt 0 ] 2>/dev/null && flag WARN "$dev: Reallocated_Sector_Ct = $realloc"
             [ -n "$pending" ] && [ "$pending" -gt 0 ] 2>/dev/null && flag CRIT "$dev: Current_Pending_Sector = $pending"
             [ -n "$uncorr" ] && [ "$uncorr" -gt 0 ] 2>/dev/null && flag CRIT "$dev: Offline_Uncorrectable = $uncorr"
@@ -384,7 +389,7 @@ else
                 elif mount -o ro "$dev" "$mp" 2>/dev/null; then
                     opts="$(findmnt -n -o OPTIONS --mountpoint "$mp" 2>/dev/null)"
                     if [[ ",$opts," == *,ro,* ]]; then mounted=1; echo "Mounted read-only."
-                    else umount "$mp" 2>/dev/null; fi
+                    else umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null; fi
                 fi
                 if [ "$mounted" -ne 1 ]; then
                     note "Could not mount $dev read-only (BitLocker? dirty volume? unsupported driver?)."
@@ -396,7 +401,7 @@ else
                 echo "Mount options: $opts"
                 if [[ ",$opts," != *,ro,* ]]; then
                     note "Mount is not read-only - unmounting without inspecting."
-                    umount "$mp" 2>/dev/null
+                    umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null
                     continue
                 fi
             fi

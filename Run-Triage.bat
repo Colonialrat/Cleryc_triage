@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-title Cleryc Triage v1.1 by Cleryc Labs - Portable USB Triage Collector
+title Cleryc Triage v1.2.0 by Cleryc Labs - Portable USB Triage Collector
 cd /d "%~dp0"
 
 set "SCRIPT_DIR=%~dp0"
@@ -16,9 +16,12 @@ if not exist "%PS1%" (
     goto :end
 )
 
-rem ---- Already elevated? Run the collector directly and pass through CLI args.
-net session >nul 2>&1
-if %errorlevel% equ 0 (
+rem ---- Already elevated? Uses WindowsPrincipal instead of "net session", which
+rem ---- fails when the Server service is disabled. Run directly, pass CLI args.
+set "ISADMIN=0"
+for /f "usebackq delims=" %%A in (`"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "try { if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { 'ADMIN' } else { 'USER' } } catch { 'USER' }"`) do set "ROLE=%%A"
+if /i "%ROLE%"=="ADMIN" set "ISADMIN=1"
+if "%ISADMIN%"=="1" (
     echo.
     echo   [Cleryc] Running as Administrator.
     "%PSHOST%" -NoProfile -ExecutionPolicy Bypass -File "%PS1%" %*
@@ -27,11 +30,11 @@ if %errorlevel% equ 0 (
 
 rem ---- Does the command line already request -Redact?
 set "HASREDACT="
-if defined PSARGS echo.%PSARGS% | find /i "redact" >nul 2>&1 && set "HASREDACT=-Redact"
+if defined PSARGS echo."%PSARGS%" | find /i "redact" >nul 2>&1 && set "HASREDACT=-Redact"
 
 echo.
 echo   ==============================================================
-echo    Cleryc Triage v1.1 by Cleryc Labs  ^|  Portable USB Triage Collector
+echo    Cleryc Triage v1.2.0 by Cleryc Labs  ^|  Portable USB Triage Collector
 echo   ==============================================================
 echo    This window is NOT running as Administrator.
 echo.
@@ -82,12 +85,13 @@ echo.
 echo   [Cleryc] Requesting Administrator elevation ^(accept the UAC prompt^)...
 rem The elevated PowerShell reads the collector path and arguments from inherited
 rem environment variables, which avoids fragile quoting when the USB path has spaces.
+rem All arguments (for example -Redact or -OutputDir "path") are forwarded unchanged.
 rem The elevated command is passed as -EncodedCommand and keeps its window open
 rem until Enter is pressed so the saved report path and flags stay visible.
 set "CLERYC_PS=%PSHOST%"
 set "CLERYC_PS1=%PS1%"
 set "CLERYC_ARGS=%ELEV_ARGS%"
-"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "$c = '$h = @{}; if ($env:CLERYC_ARGS -match ''(?i)redact'') { $h[''Redact''] = $true }; & $env:CLERYC_PS1 @h; Write-Host ''''; Read-Host ''Press Enter to close this window'' | Out-Null'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); try { Start-Process -FilePath $env:CLERYC_PS -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -Verb RunAs -Wait -ErrorAction Stop | Out-Null; exit 0 } catch { Write-Host ('   Elevation cancelled or failed: ' + $_.Exception.Message) -ForegroundColor Yellow; exit 1 }"
+"%PSHOST%" -NoProfile -ExecutionPolicy Bypass -Command "$c = '$a = @(); if ($env:CLERYC_ARGS -and $env:CLERYC_ARGS.Trim()) { $a = @([System.Management.Automation.PSParser]::Tokenize($env:CLERYC_ARGS, [ref]$null) | Where-Object { $_.Type -in @(''Command'',''CommandArgument'',''CommandParameter'',''String'',''Number'') } | ForEach-Object { $_.Content }) }; $h = @{}; $rest = @(); for ($i = 0; $i -lt $a.Count; $i++) { if ($a[$i] -ieq ''-Redact'') { $h[''Redact''] = $true } elseif ($a[$i] -ieq ''-OutputDir'' -and ($i + 1) -lt $a.Count) { $h[''OutputDir''] = $a[$i + 1]; $i++ } else { $rest += $a[$i] } }; & $env:CLERYC_PS1 @h; Write-Host ''''; Read-Host ''Press Enter to close this window'' | Out-Null'; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($c)); try { Start-Process -FilePath $env:CLERYC_PS -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$enc) -Verb RunAs -Wait -ErrorAction Stop | Out-Null; exit 0 } catch { Write-Host ('   Elevation cancelled or failed: ' + $_.Exception.Message) -ForegroundColor Yellow; exit 1 }"
 if errorlevel 1 (
     echo.
     echo   Elevation did not happen. Running as Standard User instead ^(read-only^)...
