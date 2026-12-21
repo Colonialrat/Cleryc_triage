@@ -1,6 +1,6 @@
 # Cleryc Triage
 
-Current version: **v1.2.0**
+Current version: **v1.2.1**
 
 **Cleryc Triage by Cleryc Labs** is a portable, read-only Windows & Linux diagnostic collector for the tech bench. Put it on a USB drive, plug the drive into a sick PC (Windows, or an unbootable PC booted from a Linux Mint Live USB), and it gathers diagnostics into one compact `triage-report-*.txt` file (about 50-200 KB) in the `reports/` folder.
 
@@ -57,6 +57,15 @@ Options: `--mount-ntfs` / `--no-mount-ntfs` (skip the question about the read-on
 - Linux: dmesg, journal errors, SMART, dmidecode, thermal data, and (optionally) a read-only look at Windows NTFS partitions
 
 Every report starts with **auto-flags** (low disk space, unhealthy disks, recent BSODs, hardware errors, and similar) so the most likely problems are visible first. See `README.txt` for the full quick-start guide.
+
+## What's new in v1.2.1
+
+Hotfix from a live Windows 11 25H2 (Windows PowerShell 5.1) bench test:
+
+- Fixed all crash-history event queries (BugCheck 1001, Kernel-Power 41, unexpected shutdown 6008, WHEA-Logger), plus the BugCheck provider, Display 4101 and WindowsUpdateClient queries. In v1.2.0 they failed with `(query failed: )` because the event XML lookup lost its `$_` when the query text was built. They now return events, feed the auto-flags, and feed the dump cross-check.
+- "No events found" is treated as a clean 0, and a real query failure always shows a non-empty error message.
+- BitLocker: only the actual system drive is labeled OS; fixed data volumes show Data and USB/removable volumes show Removable.
+- USB flash drives that report placeholder reliability values (0C, 0% wear, no error counters) now show `not reported (USB)`.
 
 ## What's new in v1.2.0
 

@@ -1,4 +1,4 @@
-CLERYC TRIAGE v1.2.0 BY CLERYC LABS - PORTABLE USB TRIAGE COLLECTOR  (Bench Quick-Start)
+CLERYC TRIAGE v1.2.1 BY CLERYC LABS - PORTABLE USB TRIAGE COLLECTOR  (Bench Quick-Start)
 =======================================================================
 
 WHAT IT IS

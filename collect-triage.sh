@@ -6,7 +6,7 @@
 #  Usage: sudo ./collect-triage.sh [--redact] [--mount-ntfs | --no-mount-ntfs]
 # =============================================================================
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 START_TS=$(date +%s)
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")" && pwd)"

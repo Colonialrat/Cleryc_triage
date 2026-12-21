@@ -320,6 +320,7 @@ $rcRes = Invoke-Safe -TimeoutSec 20 -Label 'Get-StorageReliabilityCounter' -Scri
         $rc = $pd | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
         [pscustomobject]@{
             Id = $pd.DeviceId; Name = $pd.FriendlyName
+            BusType = [string]$pd.BusType
             Temp = $rc.Temperature; TempMax = $rc.TemperatureMax; Wear = $rc.Wear
             ReadErrTotal = $rc.ReadErrorsTotal; ReadErrUncorr = $rc.ReadErrorsUncorrected
             WriteErrTotal = $rc.WriteErrorsTotal; WriteErrUncorr = $rc.WriteErrorsUncorrected
@@ -337,6 +338,17 @@ if ($rcRes.Ok) {
         foreach ($rv in $rcVals) { if ($null -ne $rv -and ([string]$rv).Trim() -ne '') { $rcHasAny = $true; break } }
         if (-not $rcHasAny) {
             $diskLines.Add(('  #{0} {1}: no reliability counters reported (common for USB flash drives and some controllers)' -f $r.Id, (Val $r.Name)))
+            continue
+        }
+        $isUsb = ([string]$r.BusType -match '(?i)USB') -or ([string]$r.BusType -eq '7')
+        $errsEmpty = $true
+        foreach ($rv in @($r.ReadErrTotal, $r.ReadErrUncorr, $r.WriteErrTotal, $r.WriteErrUncorr, $r.PowerOnHours)) {
+            if ($null -ne $rv -and ([string]$rv).Trim() -ne '') { $errsEmpty = $false; break }
+        }
+        $tempEmpty = ($null -eq $r.Temp) -or ([string]$r.Temp).Trim() -eq '' -or ([string]$r.Temp).Trim() -eq '0'
+        if ($isUsb -and $errsEmpty -and $tempEmpty) {
+            $diskLines.Add(('  #{0} {1}: not reported (USB)' -f $r.Id, (Val $r.Name)))
+            $rcAny = $true
             continue
         }
         $rcAny = $true
@@ -407,8 +419,35 @@ function Get-EventData {
 
 function Get-EventsSafe {
     param([string]$LogName, [string]$Extra, [int]$Max = 200, [int]$TimeoutSec = 12, [string]$Label = 'event query')
-    $cmd = "Get-WinEvent -FilterHashtable @{ LogName='$LogName'; $Extra } -MaxEvents $Max -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message, @{n='Xml';e={$_.ToXml()}}"
-    return (Invoke-Safe -TimeoutSec $TimeoutSec -Label $Label -Script ([scriptblock]::Create($cmd)))
+    # NOTE: the calculated property must keep the literal $_ - build it in a single-quoted
+    # string so the double-quoted prefix cannot expand $_ to an empty value (v1.2.0 bug:
+    # every Get-EventsSafe query failed with a parse error and an empty error message).
+    $cmd = "Get-WinEvent -FilterHashtable @{ LogName='$LogName'; $Extra } -MaxEvents $Max -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message, " + '@{n=''Xml'';e={$_.ToXml()}}'
+    $sb = $null
+    try { $sb = [scriptblock]::Create($cmd) }
+    catch {
+        $msg = [string]$_.Exception.Message
+        if (-not $msg) { $msg = [string]$_ }
+        if (-not $msg) { $msg = 'could not build event query' }
+        return [pscustomobject]@{ Ok = $false; Output = @(); Error = ('invalid query: ' + $msg) }
+    }
+    $res = Invoke-Safe -TimeoutSec $TimeoutSec -Label $Label -Script $sb
+    # "No events were found..." is not a failure: report it as a clean empty result.
+    if ($res.Error -and ([string]$res.Error -match '(?i)No events were found|NoMatchingEventsFound')) {
+        $res = [pscustomobject]@{ Ok = $res.Ok; Output = $res.Output; Error = '' }
+    }
+    if (-not $res.Ok -and -not ([string]$res.Error).Trim()) {
+        $res = [pscustomobject]@{ Ok = $false; Output = @(); Error = 'unknown error (no message returned)' }
+    }
+    return $res
+}
+
+function Get-QueryErrorText {
+    param($Res)
+    $m = ''
+    if ($Res) { $m = ([string]$Res.Error).Trim() }
+    if (-not $m) { $m = 'unknown error (no message returned)' }
+    return (Short $m 160)
 }
 
 $crashDefs = @(
@@ -426,7 +465,7 @@ foreach ($cd in $crashDefs) {
     $crashCounts += $evs.Count
     if ($cd.Extra -match "WER-SystemErrorReporting") { $bugcheckEvs = $evs }
     $bsodLines.Add(("{0}: {1} event(s) in last 30 days" -f $cd.Name, $evs.Count))
-    if (-not $r.Ok) { $bsodLines.Add(("   (query failed: {0})" -f (Short $r.Error 160))) }
+    if (-not $r.Ok) { $bsodLines.Add(("   (query failed: {0})" -f (Get-QueryErrorText $r))) }
     elseif ($evs.Count -eq 0 -and $r.Error -match 'denied') { $bsodLines.Add(("   (note: {0})" -f (Short $r.Error 160))) }
     $isKp41 = ($cd.Extra -match "ProviderName='Microsoft-Windows-Kernel-Power'")
     $isWhea = ($cd.Extra -match "ProviderName='Microsoft-Windows-WHEA-Logger'")
@@ -660,7 +699,7 @@ foreach ($logName in @('System', 'Application')) {
     $capNote = ''
     if ($evs.Count -ge 3000) { $capNote = ' (capped at 3000 scanned)' }
     $evtLines.Add(("{0} log: {1} Critical/Error event(s) in last 14 days{2}" -f $logName, $evs.Count, $capNote))
-    if (-not $r.Ok) { $evtLines.Add(("   (query failed: {0})" -f (Short $r.Error 160))) }
+    if (-not $r.Ok) { $evtLines.Add(("   (query failed: {0})" -f (Get-QueryErrorText $r))) }
     elseif ($evs.Count -eq 0 -and $r.Error) { $evtLines.Add(("   (note: {0})" -f (Short $r.Error 160))) }
     if ($evs.Count -gt 0) {
         $groups = @($evs | Group-Object { '{0}|{1}|{2}' -f $_.ProviderName, $_.Id, $_.LevelDisplayName } | Sort-Object Count -Descending)
@@ -1025,6 +1064,26 @@ function Read-TailText {
     }
 }
 
+function Get-BlVolumeKind {
+    param($DriveLetter, $VolumeType)
+    $dl = ([string]$DriveLetter).Trim().TrimEnd('\')
+    $sys = ([string]$env:SystemDrive).Trim().TrimEnd('\')
+    if (-not $sys) { $sys = 'C:' }
+    $driveType = $null
+    if ($dl) {
+        try {
+            $ld = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $dl) -ErrorAction Stop
+            if ($ld) { $driveType = [int]$ld.DriveType }
+        } catch { }
+    }
+    if ($dl -and ($dl -ieq $sys)) { return 'OS' }
+    if ($driveType -eq 2) { return 'Removable' }
+    $vtNum = $null
+    try { if ($null -ne $VolumeType -and ([string]$VolumeType).Trim() -ne '') { $vtNum = [int]$VolumeType } } catch { }
+    if ($vtNum -eq 2) { return 'Removable' }
+    return 'Data'
+}
+
 # --- 1. BitLocker (status only - recovery keys / protectors are NEVER queried) --
 Write-Host '   - BitLocker / device identity / GPU TDR / network extras'
 $benchLines.Add('BitLocker status (status only - recovery keys and protectors are never read):')
@@ -1041,8 +1100,8 @@ if ($blRes.Ok -and @($blRes.Output | Where-Object { $_ }).Count -gt 0) {
         $ps = [int]$v.ProtectionStatus; $cs = [int]$v.ConversionStatus
         $psT = 'Unknown'; if ($protMap.ContainsKey($ps)) { $psT = $protMap[$ps] }
         $csT = [string]$cs; if ($convMap.ContainsKey($cs)) { $csT = $convMap[$cs] }
-        $vt = 'data'
-        if ([int]$v.VolumeType -eq 0) { $vt = 'OS' } elseif ([int]$v.VolumeType -eq 2) { $vt = 'OS' }
+        # Win32_EncryptableVolume VolumeType: 0 = OS volume, 1 = fixed data, 2 = removable data.
+        $vt = Get-BlVolumeKind -DriveLetter $v.DriveLetter -VolumeType $v.VolumeType
         $benchLines.Add(('   {0,-4} ({1})  Protection={2}  Conversion={3}' -f (Val $v.DriveLetter '?:'), $vt, $psT, $csT))
         if ($cs -eq 1 -or $cs -eq 2 -or $cs -eq 4) {
             if ($ps -eq 1) { Add-Flag 'INFO' ("BitLocker is ON (protected) on {0} - have the recovery key ready before BIOS/firmware/hardware changes" -f (Val $v.DriveLetter 'a volume')) }
@@ -1383,7 +1442,7 @@ $header = New-Object System.Text.StringBuilder
 [void]$header.AppendLine(('Privilege Level : {0}' -f $privLabel))
 [void]$header.AppendLine(('PowerShell      : {0} ({1})' -f $psVer, $PSVersionTable.PSEdition))
 [void]$header.AppendLine(('Redacted        : {0}' -f [bool]$Redact))
-[void]$header.AppendLine('Collector       : Cleryc Triage v1.2.0 by Cleryc Labs (read-only; no customer settings changed)')
+[void]$header.AppendLine('Collector       : Cleryc Triage v1.2.1 by Cleryc Labs (read-only; no customer settings changed)')
 [void]$header.AppendLine('')
 [void]$header.AppendLine(('=' * 78))
 [void]$header.AppendLine('  AUTO-FLAGS SUMMARY')
