@@ -36,7 +36,28 @@ function Add-L { param([string]$Text = '') [void]$script:Body.AppendLine($Text) 
 function Add-Section { param([string]$Title) Add-L ''; Add-L ('=' * 78); Add-L ("  $Title"); Add-L ('=' * 78) }
 function Add-Flag { param([string]$Level, [string]$Text) $script:Flags.Add(("[{0}] {1}" -f $Level, $Text)) }
 function Add-Note { param([string]$Text) $script:Notes.Add($Text) }
-function Track-Serial { param($Value) if ($Value) { $v = ([string]$Value).Trim(); if ($v.Length -ge 4) { $script:Serials.Add($v) } } }
+function Track-Serial { param($Value) if ($Value) { $v = Clean-Serial $Value; if ($v.Length -ge 4) { $script:Serials.Add($v) } } }
+
+# Removes non-printable / control characters (e.g. trailing 0x06 0x18 bytes some USB
+# bridges append) and collapses whitespace so serial strings print cleanly.
+function Clean-Serial {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    $s = ([string]$Value) -replace '[\x00-\x1F\x7F-\x9F]', ''
+    $s = $s -replace '\s{2,}', ' '
+    return $s.Trim()
+}
+
+function Fmt-mV {
+    param($V)
+    if ($null -eq $V -or ([string]$V).Trim() -eq '') { return 'n/a' }
+    try {
+        $n = [int]$V
+        if ($n -le 0) { return 'n/a' }
+        if ($n -ge 100) { return ('{0:0.00} V' -f ($n / 1000)) }
+        return ('{0} mV' -f $n)
+    } catch { return [string]$V }
+}
 
 function Short {
     param($Text, [int]$Max = 220)
@@ -152,7 +173,7 @@ $sysLines.Add(("Local Time        : {0} ({1})" -f (Get-Date -Format 'yyyy-MM-dd 
 $sysLines.Add(("Manufacturer      : {0}" -f (Val $cs.Manufacturer)))
 $sysLines.Add(("Model             : {0}" -f (Val $cs.Model)))
 $sysLines.Add(("System SKU        : {0}" -f (Val $cs.SystemSKUNumber)))
-$sysLines.Add(("Serial Number     : {0}" -f (Val $bios.SerialNumber)))
+$sysLines.Add(("Serial Number     : {0}" -f (Val (Clean-Serial $bios.SerialNumber))))
 $sysLines.Add(("Baseboard         : {0} {1}" -f (Val $bb.Manufacturer), (Val $bb.Product)))
 $sysLines.Add(("BIOS              : {0} {1}  (date {2})" -f (Val $bios.Manufacturer), (Val $bios.SMBIOSBIOSVersion), (Fmt-Date $bios.ReleaseDate)))
 $fwType = 'n/a'
@@ -195,13 +216,25 @@ $sysLines.Add(("RAM Total         : {0} GB (free {1} GB)" -f (Val $totalRamGB), 
 $dimms = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
 $slots = Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($slots) { $sysLines.Add(("RAM Slots         : {0} used of {1}" -f $dimms.Count, $slots.MemoryDevices)) }
+$dimmIdx = 1
+$script:RamAboveRated = $false
 $memTypeMap = @{ 20 = 'DDR'; 21 = 'DDR2'; 22 = 'DDR2 FB-DIMM'; 24 = 'DDR3'; 26 = 'DDR4'; 34 = 'DDR5'; 35 = 'LPDDR5' }
 foreach ($d in $dimms) {
     Track-Serial $d.SerialNumber
     $mt = 0; try { $mt = [int]$d.SMBIOSMemoryType } catch { }
     $mtName = 'type ' + $mt
     if ($memTypeMap.ContainsKey($mt)) { $mtName = $memTypeMap[$mt] }
-    $sysLines.Add(("  DIMM {0,-12}: {1,8}  {2} @ {3} MT/s  {4} {5}  SN {6}" -f (Val $d.DeviceLocator), (Fmt-GB $d.Capacity), $mtName, (Val $d.Speed), (Val $d.Manufacturer), (Val $d.PartNumber), (Val $d.SerialNumber)))
+    $loc = Val $d.DeviceLocator
+    $bank = Val $d.BankLabel
+    $rated = Val $d.Speed
+    $conf = Val $d.ConfiguredClockSpeed
+    $sysLines.Add(("  DIMM #{0}  Locator={1}  Bank={2}  {3}  {4}  rated {5} MT/s  configured {6} MT/s  voltage {7}  {8} {9}  SN {10}" -f ($dimmIdx), $loc, $bank, (Fmt-GB $d.Capacity), $mtName, $rated, $conf, (Fmt-mV $d.ConfiguredVoltage), (Val $d.Manufacturer), (Val $d.PartNumber), (Val (Clean-Serial $d.SerialNumber))))
+    try {
+        if ($d.Speed -and $d.ConfiguredClockSpeed -and ([int]$d.ConfiguredClockSpeed -gt [int]$d.Speed)) {
+            $script:RamAboveRated = $true
+        }
+    } catch { }
+    $dimmIdx++
 }
 
 $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
@@ -240,7 +273,7 @@ $diskLines.Add('Physical Disks (Win32_DiskDrive):')
 $dd = @(Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue)
 foreach ($d in $dd) {
     Track-Serial $d.SerialNumber
-    $diskLines.Add(('  {0}  {1}  {2}  {3}  Interface={4}  Status={5}  Serial={6}' -f $d.DeviceID, (Val $d.Model), (Fmt-GB $d.Size), (Val $d.MediaType), (Val $d.InterfaceType), (Val $d.Status), (Val $d.SerialNumber)))
+    $diskLines.Add(('  {0}  {1}  {2}  {3}  Interface={4}  Status={5}  Serial={6}' -f $d.DeviceID, (Val $d.Model), (Fmt-GB $d.Size), (Val $d.MediaType), (Val $d.InterfaceType), (Val $d.Status), (Val (Clean-Serial $d.SerialNumber))))
     if ($d.Status -and $d.Status -notin @('OK', 'Unknown')) { Add-Flag 'WARN' ("Disk '{0}' reports Status = {1}" -f $d.Model, $d.Status) }
 }
 
@@ -254,7 +287,7 @@ if ($pdRes.Ok -and $pdRes.Output.Count -gt 0) {
         if (-not $p) { continue }
         Track-Serial $p.SerialNumber
         $ops = (@($p.OperationalStatus) | ForEach-Object { [string]$_ }) -join ','
-        $diskLines.Add(('  #{0}  {1}  {2}/{3}  Health={4}  OpStatus={5}  {6}  FW={7}  Serial={8}' -f $p.DeviceId, (Val $p.FriendlyName), (Val $p.MediaType), (Val $p.BusType), (Val $p.HealthStatus), $ops, (Fmt-GB $p.Size), (Val $p.FirmwareVersion), (Val $p.SerialNumber)))
+        $diskLines.Add(('  #{0}  {1}  {2}/{3}  Health={4}  OpStatus={5}  {6}  FW={7}  Serial={8}' -f $p.DeviceId, (Val $p.FriendlyName), (Val $p.MediaType), (Val $p.BusType), (Val $p.HealthStatus), $ops, (Fmt-GB $p.Size), (Val $p.FirmwareVersion), (Val (Clean-Serial $p.SerialNumber))))
         if ($p.HealthStatus -and ([string]$p.HealthStatus) -ne 'Healthy' -and ([string]$p.HealthStatus) -ne '0') {
             Add-Flag 'CRIT' ("Physical disk #{0} '{1}' reports HealthStatus = {2}" -f $p.DeviceId, $p.FriendlyName, $p.HealthStatus)
         }
@@ -332,9 +365,25 @@ Write-Host '   - BSOD / BugCheck / minidumps'
 $bsodLines = New-Object System.Collections.Generic.List[string]
 $since30 = (Get-Date).AddDays(-30)
 
+# Reads named EventData fields from an event's XML (returns a hashtable).
+function Get-EventData {
+    param($Xml)
+    $h = @{}
+    if (-not $Xml) { return $h }
+    try {
+        [xml]$x = [string]$Xml
+        if ($x.Event -and $x.Event.EventData -and $x.Event.EventData.Data) {
+            foreach ($d in @($x.Event.EventData.Data)) {
+                if ($d -is [System.Xml.XmlElement] -and $d.HasAttribute('Name')) { $h[$d.GetAttribute('Name')] = [string]$d.InnerText }
+            }
+        }
+    } catch { }
+    return $h
+}
+
 function Get-EventsSafe {
     param([string]$LogName, [string]$Extra, [int]$Max = 200, [int]$TimeoutSec = 12, [string]$Label = 'event query')
-    $cmd = "Get-WinEvent -FilterHashtable @{ LogName='$LogName'; $Extra } -MaxEvents $Max -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message"
+    $cmd = "Get-WinEvent -FilterHashtable @{ LogName='$LogName'; $Extra } -MaxEvents $Max -ErrorAction SilentlyContinue | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message, @{n='Xml';e={$_.ToXml()}}"
     return (Invoke-Safe -TimeoutSec $TimeoutSec -Label $Label -Script ([scriptblock]::Create($cmd)))
 }
 
@@ -345,23 +394,53 @@ $crashDefs = @(
     @{ Name = 'WHEA-Logger hardware errors (17/18/19/20)'; Extra = "Id=17,18,19,20; ProviderName='Microsoft-Windows-WHEA-Logger'; StartTime=(Get-Date).AddDays(-30)" }
 )
 $crashCounts = @()
+$bugcheckEvs = @()
 foreach ($cd in $crashDefs) {
     $r = Get-EventsSafe -LogName 'System' -Extra $cd.Extra -Max 100 -Label $cd.Name
     $evs = @()
     if ($r.Ok) { $evs = @($r.Output | Where-Object { $_ }) }
     $crashCounts += $evs.Count
+    if ($cd.Extra -match "WER-SystemErrorReporting") { $bugcheckEvs = $evs }
     $bsodLines.Add(("{0}: {1} event(s) in last 30 days" -f $cd.Name, $evs.Count))
     if (-not $r.Ok) { $bsodLines.Add(("   (query failed: {0})" -f (Short $r.Error 160))) }
     elseif ($evs.Count -eq 0 -and $r.Error -match 'denied') { $bsodLines.Add(("   (note: {0})" -f (Short $r.Error 160))) }
-    foreach ($e in ($evs | Select-Object -First 8)) {
+    $isKp41 = ($cd.Extra -match "ProviderName='Microsoft-Windows-Kernel-Power'")
+    $showN = 8
+    if ($isKp41) { $showN = 30 }
+    foreach ($e in ($evs | Select-Object -First $showN)) {
         $bsodLines.Add(('   {0}  ID {1}  {2}' -f (Fmt-Date $e.TimeCreated), $e.Id, (Short $e.Message 300)))
+        if ($isKp41) {
+            $ed = Get-EventData $e.Xml
+            $bcTxt = 'n/a'
+            if ($ed.ContainsKey('BugcheckCode') -and ([string]$ed['BugcheckCode']).Trim() -ne '') {
+                try {
+                    $bcNum = [uint32]([int64]$ed['BugcheckCode'] -band 0xFFFFFFFFL)
+                    if ($bcNum -eq 0) { $bcTxt = '0x0 (no bugcheck - hard hang, reset, or power loss)' }
+                    else { $bcTxt = ('0x{0:x8} ({1})' -f $bcNum, $bcNum) }
+                } catch { $bcTxt = [string]$ed['BugcheckCode'] }
+            }
+            $pbTxt = 'n/a'
+            if ($ed.ContainsKey('PowerButtonTimestamp')) {
+                $pbRaw = ([string]$ed['PowerButtonTimestamp']).Trim()
+                $pbTxt = $pbRaw
+                try {
+                    $pbNum = [int64]$pbRaw
+                    if ($pbNum -eq 0) { $pbTxt = '0 (power button not held)' }
+                    else { $pbTxt = ('{0} ({1})' -f $pbNum, ([datetime]::FromFileTime($pbNum)).ToString('yyyy-MM-dd HH:mm:ss')) }
+                } catch { }
+            }
+            $sleepTxt = 'n/a'
+            if ($ed.ContainsKey('SleepInProgress')) { $sleepTxt = [string]$ed['SleepInProgress'] }
+            $bsodLines.Add(('        BugcheckCode={0}  PowerButtonTimestamp={1}  SleepInProgress={2}' -f $bcTxt, $pbTxt, $sleepTxt))
+        }
     }
-    if ($evs.Count -gt 8) { $bsodLines.Add(("   ... {0} more not shown" -f ($evs.Count - 8))) }
+    if ($evs.Count -gt $showN) { $bsodLines.Add(("   ... {0} more not shown" -f ($evs.Count - $showN))) }
     $bsodLines.Add('')
 }
 $bcClassic = Get-EventsSafe -LogName 'System' -Extra "Id=1001; ProviderName='BugCheck'; StartTime=(Get-Date).AddDays(-30)" -Max 50 -Label 'BugCheck provider'
 $bcClassicEvs = @()
 if ($bcClassic.Ok) { $bcClassicEvs = @($bcClassic.Output | Where-Object { $_ }) }
+$allBugcheckEvs = @($bugcheckEvs) + @($bcClassicEvs)
 if ($bcClassicEvs.Count -gt 0) {
     $bsodLines.Add(("BugCheck provider (1001): {0} event(s)" -f $bcClassicEvs.Count))
     foreach ($e in ($bcClassicEvs | Select-Object -First 5)) { $bsodLines.Add(('   {0}  {1}' -f (Fmt-Date $e.TimeCreated), (Short $e.Message 300))) }
@@ -402,6 +481,54 @@ if (Test-Path -LiteralPath $miniDir) {
 } else {
     $bsodLines.Add('   (folder does not exist - no minidumps recorded)')
 }
+# Cross-check dump filenames named in BugCheck 1001 messages against files on disk.
+$bsodLines.Add('BugCheck dump cross-check (Event 1001 "dump was saved in" vs files in Minidump):')
+if ($listErr) {
+    $bsodLines.Add('   Skipped: minidump folder could not be listed.')
+} else {
+    $onDisk = @{}
+    foreach ($m in $minis) { $onDisk[$m.Name.ToLowerInvariant()] = $m }
+    $referenced = @{}
+    $refLines = New-Object System.Collections.Generic.List[string]
+    $missing = 0
+    foreach ($e in $allBugcheckEvs) {
+        $msg = [string]$e.Message
+        $names = @([regex]::Matches($msg, '(?i)([^\\/\s:"]+\.dmp)') | ForEach-Object { $_.Groups[1].Value })
+        $code = ''
+        $cm = [regex]::Match($msg, '0x[0-9a-fA-F]{8}')
+        if ($cm.Success) { $code = $cm.Value }
+        if ($names.Count -eq 0) {
+            if ($msg -match '(?i)no dump|dump file could not|not saved') {
+                $refLines.Add(('   {0}  BugCheck {1}: no dump file was saved (per event message)' -f (Fmt-Date $e.TimeCreated), (Val $code '')))
+            }
+            continue
+        }
+        foreach ($nm in ($names | Select-Object -Unique)) {
+            $key = $nm.ToLowerInvariant()
+            if ($referenced.ContainsKey($key)) { continue }
+            $referenced[$key] = $true
+            if ($onDisk.ContainsKey($key)) {
+                $refLines.Add(('   {0}  BugCheck {1}: {2} - present on disk' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm))
+            } else {
+                $missing++
+                $refLines.Add(('   {0}  BugCheck {1}: {2} - MISSING from {3} (deleted, moved, or overwritten)' -f (Fmt-Date $e.TimeCreated), (Val $code ''), $nm, $miniDir))
+            }
+        }
+    }
+    $unref = 0
+    foreach ($m in $minis) {
+        if (-not $referenced.ContainsKey($m.Name.ToLowerInvariant())) {
+            $unref++
+            $refLines.Add(('   {0}  {1} - on disk but no matching BugCheck 1001 event in the last 30 days' -f $m.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'), $m.Name))
+        }
+    }
+    if ($refLines.Count -eq 0) { $bsodLines.Add('   No BugCheck dump references and no minidump files to compare.') }
+    else { foreach ($l in $refLines) { $bsodLines.Add($l) } }
+    if ($missing -gt 0) { Add-Flag 'WARN' ("{0} dump file(s) named by BugCheck events are missing from the Minidump folder" -f $missing) }
+    if ($unref -gt 0) { Add-Flag 'INFO' ("{0} minidump file(s) on disk have no matching BugCheck 1001 event in the last 30 days" -f $unref) }
+}
+$bsodLines.Add('')
+
 $memDmp = Join-Path $winDir 'MEMORY.DMP'
 if (Test-Path -LiteralPath $memDmp) {
     try {
@@ -441,15 +568,25 @@ foreach ($logName in @('System', 'Application')) {
         $evtLines.Add(('   {0,5}  {1,-19}  {2,-8}  {3,-6}  {4}' -f 'Count', 'Latest', 'Level', 'EvtID', 'Provider  |  Sample message'))
         foreach ($g in ($groups | Select-Object -First 25)) {
             $latest = $g.Group | Sort-Object TimeCreated -Descending | Select-Object -First 1
-            $evtLines.Add(('   {0,5}  {1,-19}  {2,-8}  {3,-6}  {4}  |  {5}' -f $g.Count, $latest.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'), $latest.LevelDisplayName, $latest.Id, $latest.ProviderName, (Short $latest.Message 220)))
+            $gMax = 220
+            if ($latest.ProviderName -in @('Application Error', 'Application Hang', '.NET Runtime', 'Windows Error Reporting')) { $gMax = 600 }
+            $evtLines.Add(('   {0,5}  {1,-19}  {2,-8}  {3,-6}  {4}  |  {5}' -f $g.Count, $latest.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'), $latest.LevelDisplayName, $latest.Id, $latest.ProviderName, (Short $latest.Message $gMax)))
         }
         $rawN = 15; if ($logName -eq 'Application') { $rawN = 10 }
         $evtLines.Add('')
         $evtLines.Add(("   Most recent {0} raw {1} Critical/Error events:" -f $rawN, $logName))
         foreach ($e in ($evs | Select-Object -First $rawN)) {
-            $evtLines.Add(('   {0}  {1,-8}  {2} {3}: {4}' -f $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'), $e.LevelDisplayName, $e.ProviderName, $e.Id, (Short $e.Message 220)))
+            $eMax = 220
+            if ($e.ProviderName -in @('Application Error', 'Application Hang', '.NET Runtime', 'Windows Error Reporting')) { $eMax = 600 }
+            $evtLines.Add(('   {0}  {1,-8}  {2} {3}: {4}' -f $e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'), $e.LevelDisplayName, $e.ProviderName, $e.Id, (Short $e.Message $eMax)))
         }
-        $diskErr = @($evs | Where-Object { $_.ProviderName -match '^(disk|Ntfs|storahci|stornvme|iaStorA|iaStorAC|volmgr|Microsoft-Windows-Ntfs)$' })
+        # volmgr 46/161/162 are crash-dump creation events logged around a BSOD, not disk errors.
+        $volmgrDump = @($evs | Where-Object { $_.ProviderName -eq 'volmgr' -and $_.Id -in @(46, 161, 162) })
+        $diskErr = @($evs | Where-Object { ($_.ProviderName -match '^(disk|Ntfs|storahci|stornvme|iaStorA|iaStorAC|volmgr|Microsoft-Windows-Ntfs)$') -and -not ($_.ProviderName -eq 'volmgr' -and $_.Id -in @(46, 161, 162)) })
+        if ($logName -eq 'System' -and $volmgrDump.Count -gt 0) {
+            $ids = (@($volmgrDump | ForEach-Object { [string]$_.Id } | Select-Object -Unique | Sort-Object) -join '/')
+            Add-Flag 'INFO' ("{0} volmgr crash-dump event(s) ({1}) in the last 14 days - dump-file creation around BSODs, not disk errors" -f $volmgrDump.Count, $ids)
+        }
         if ($diskErr.Count -gt 0) {
             Add-Flag 'WARN' ("{0} disk/NTFS/storage controller error event(s) in the {1} log (last 14 days) - check drive health/cables" -f $diskErr.Count, $logName)
         }
@@ -460,6 +597,64 @@ foreach ($logName in @('System', 'Application')) {
     }
     $evtLines.Add('')
 }
+
+# ------------------------------------------------------------- drivers ------
+Write-Host '   - Drivers (storage / display / network)'
+$drvLines = New-Object System.Collections.Generic.List[string]
+
+$drvLines.Add('Storage driver files (System32\drivers):')
+$drvDir = Join-Path $winDir 'System32\drivers'
+foreach ($dn in @('stornvme.sys', 'storahci.sys', 'iastorac.sys', 'iastorA.sys', 'disk.sys', 'storport.sys', 'partmgr.sys')) {
+    $fp = Join-Path $drvDir $dn
+    if (Test-Path -LiteralPath $fp) {
+        try {
+            $vi = (Get-Item -LiteralPath $fp -ErrorAction Stop).VersionInfo
+            $fv = Val $vi.FileVersion
+            $pv = Val $vi.ProductVersion
+            $extra = ''
+            if ($pv -ne 'n/a' -and $pv -ne $fv) { $extra = "  (product {0})" -f $pv }
+            $drvLines.Add(('  {0,-14} {1}{2}' -f $dn, $fv, $extra))
+        } catch { $drvLines.Add(('  {0,-14} present (version not readable)' -f $dn)) }
+    } elseif ($dn -eq 'stornvme.sys') {
+        $drvLines.Add(('  {0,-14} not present' -f $dn))
+    }
+}
+
+$drvLines.Add('')
+$drvLines.Add('Signed drivers - Display / Network / Storage (Win32_PnPSignedDriver):')
+$sdRes = Invoke-Safe -TimeoutSec 25 -Label 'Win32_PnPSignedDriver' -Script {
+    Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop |
+        Where-Object { $_.DeviceClass -in @('DISPLAY', 'NET', 'SCSIADAPTER', 'HDC', 'DISKDRIVE', 'STORAGE') -and $_.DeviceName } |
+        Select-Object DeviceClass, DeviceName, DriverVersion, DriverDate, Manufacturer, DriverProviderName, InfName
+}
+if ($sdRes.Ok -and @($sdRes.Output | Where-Object { $_ }).Count -gt 0) {
+    $sd = @($sdRes.Output | Where-Object { $_ })
+    $classOrder = @{ 'DISPLAY' = 1; 'SCSIADAPTER' = 2; 'HDC' = 2; 'DISKDRIVE' = 2; 'STORAGE' = 2; 'NET' = 3 }
+    $sd = @($sd | Sort-Object @{ Expression = { $classOrder[([string]$_.DeviceClass).ToUpperInvariant()] } }, DeviceClass, DeviceName)
+    $drvLines.Add(('  {0,-12} {1,-52} {2,-20} {3,-10} {4}' -f 'Class', 'Device', 'DriverVersion', 'Date', 'Provider / Manufacturer'))
+    $shown = 0
+    $seen = @{}
+    foreach ($d in $sd) {
+        $key = ('{0}|{1}|{2}' -f $d.DeviceClass, $d.DeviceName, $d.DriverVersion).ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        if ($shown -ge 40) { $drvLines.Add('  ... more drivers not shown (limit 40)'); break }
+        $dd = 'n/a'
+        if ($d.DriverDate) { try { $dd = ([datetime]$d.DriverDate).ToString('yyyy-MM-dd') } catch { } }
+        $prov = Val $d.DriverProviderName (Val $d.Manufacturer)
+        $drvLines.Add(('  {0,-12} {1,-52} {2,-20} {3,-10} {4}' -f (Val $d.DeviceClass), (Short $d.DeviceName 52), (Val $d.DriverVersion), $dd, (Short $prov 40)))
+        $shown++
+    }
+    $basicDisplay = @($sd | Where-Object { $_.DeviceClass -eq 'DISPLAY' -and $_.DeviceName -match 'Basic Display' })
+    $realDisplay = @($sd | Where-Object { $_.DeviceClass -eq 'DISPLAY' -and $_.DeviceName -notmatch 'Basic Display|Basic Render|Remote Display|Hyper-V' })
+    if ($basicDisplay.Count -gt 0 -and $realDisplay.Count -eq 0) {
+        Add-Flag 'INFO' 'Only the Microsoft Basic Display Adapter driver is installed (no vendor GPU driver found)'
+    }
+} else {
+    $why = $sdRes.Error
+    $drvLines.Add(('  Unavailable ({0})' -f (Short $why 160)))
+}
+$drvLines.Add('')
 
 # ----------------------------------------------------- PnP devices ----------
 Write-Host '   - Device Manager (PnP) errors'
@@ -675,7 +870,7 @@ $header = New-Object System.Text.StringBuilder
 [void]$header.AppendLine(('Privilege Level : {0}' -f $privLabel))
 [void]$header.AppendLine(('PowerShell      : {0} ({1})' -f $psVer, $PSVersionTable.PSEdition))
 [void]$header.AppendLine(('Redacted        : {0}' -f [bool]$Redact))
-[void]$header.AppendLine('Collector       : Cleryc Triage v1.0 by Cleryc Labs (read-only; no customer settings changed)')
+[void]$header.AppendLine('Collector       : Cleryc Triage v1.1 by Cleryc Labs (read-only; no customer settings changed)')
 [void]$header.AppendLine('')
 [void]$header.AppendLine(('=' * 78))
 [void]$header.AppendLine('  AUTO-FLAGS SUMMARY')
@@ -696,6 +891,8 @@ Add-Section 'BSOD / BUGCHECK / CRASH HISTORY (last 30 days)'
 foreach ($l in $bsodLines) { Add-L $l }
 Add-Section 'EVENT VIEWER - CRITICAL & ERROR EVENTS (last 14 days)'
 foreach ($l in $evtLines) { Add-L $l }
+Add-Section 'DRIVERS - STORAGE / DISPLAY / NETWORK'
+foreach ($l in $drvLines) { Add-L $l }
 Add-Section 'DEVICE MANAGER - FAILING / ERRORED PNP DEVICES'
 foreach ($l in $pnpLines) { Add-L $l }
 Add-Section 'WINDOWS UPDATE / PENDING REBOOT / DEFENDER'

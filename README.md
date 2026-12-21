@@ -1,5 +1,7 @@
 # Cleryc Triage
 
+Current version: **v1.1**
+
 **Cleryc Triage by Cleryc Labs** is a portable, read-only Windows & Linux diagnostic collector for the tech bench. Put it on a USB drive, plug the drive into a sick PC (Windows, or an unbootable PC booted from a Linux Mint Live USB), and it gathers diagnostics into one compact `triage-report-*.txt` file (about 50-200 KB) in the `reports/` folder.
 
 Nothing runs AI on the customer machine. The collector only reads; it never changes customer settings, registry keys, services, or files.
@@ -44,15 +46,28 @@ Options: `--mount-ntfs` / `--no-mount-ntfs` (skip the question about the read-on
 
 ## What it captures
 
-- System overview: OS, hardware, CPU, RAM, uptime, privilege level
+- System overview: OS, hardware, CPU, RAM (per-module slot, bank, rated/configured speed, voltage), uptime, privilege level
 - Disk health: free space, SMART / reliability counters, disk errors
-- Crash evidence: recent BSODs, minidumps, Kernel-Power 41, WHEA hardware errors
+- Crash evidence: recent BSODs, minidumps (cross-checked against BugCheck events), Kernel-Power 41 details, WHEA hardware errors
 - Devices: errored Device Manager devices, driver problems
+- Drivers: storage driver file versions, Display / Network / Storage driver list (Windows)
 - Security and state: Defender status, pending reboot, update state
 - Network basics: adapters, reachability, DNS
 - Linux: dmesg, journal errors, SMART, dmidecode, thermal data, and (optionally) a read-only look at Windows NTFS partitions
 
 Every report starts with **auto-flags** (low disk space, unhealthy disks, recent BSODs, hardware errors, and similar) so the most likely problems are visible first. See `README.txt` for the full quick-start guide.
+
+## What's new in v1.1
+
+Field-tested updates to the Windows collector (still read-only, still Windows PowerShell 5.1 compatible):
+
+- Fixed a false-positive disk-error warning caused by `volmgr` crash-dump events (46, 161, 162); they are now listed separately as informational.
+- RAM details per module: slot index, DeviceLocator, BankLabel, rated vs configured speed, and configured voltage.
+- Kernel-Power 41 entries now include BugcheckCode (hex and decimal), PowerButtonTimestamp, and SleepInProgress, and up to 30 entries are shown instead of 8.
+- New DRIVERS section: storage driver file versions (`stornvme.sys` and others) plus a concise Display / Network / Storage signed-driver list.
+- Application Error messages are kept up to 600 characters so exception codes are not cut off.
+- Disk and RAM serials are cleaned of non-printable control characters.
+- New cross-check of dump files named in BugCheck 1001 events against the files actually in `Minidump`.
 
 ## Privacy
 
